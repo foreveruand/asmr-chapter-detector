@@ -44,3 +44,55 @@ vm.createContext(context); vm.runInContext(code, context);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 '''
     subprocess.run(['node', '-e', script], cwd=root, check=True)
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='Node.js is unavailable')
+def test_page_settings_save_only_its_own_fields():
+    root = Path(__file__).resolve().parents[1]
+    script = r'''
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const source = fs.readFileSync('web/app.js', 'utf8');
+const code = source.slice(source.indexOf('async function saveSettings'), source.indexOf("$('settings-save').onclick"));
+const elements = {'emby-url': {value:'http://example.invalid'}, 'emby-db': {value:'/db'}, 'emby-token': {value:'token'}, 'emby-auto': {checked:false}, 'emby-threshold': {value:'2'}};
+const calls = [], pill = {};
+const context = {$: id => elements[id], state: {settings: {}}, document: {querySelector: () => pill}, notify: () => {}, api: async (path, data) => {calls.push({path,data}); return {settings:{},secret_status:{emby_token:true},auto_emby:'off'}}};
+vm.createContext(context); vm.runInContext(code, context);
+(async () => {await context.saveSettings('emby'); assert.deepStrictEqual(Object.keys(calls[0].data).sort(), ['emby_auto','emby_db','emby_threshold','emby_token','emby_url']); assert.strictEqual(elements['emby-token'].value,'');})().catch(e => {console.error(e);process.exitCode=1});
+'''
+    subprocess.run(['node', '-e', script], cwd=root, check=True)
+
+
+def test_tasks_backups_and_logs_have_distinct_pages():
+    from html.parser import HTMLParser
+    class Pages(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.page = None; self.locations = {}
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == 'section': self.page = attrs.get('id')
+            if 'id' in attrs: self.locations[attrs['id']] = self.page
+        def handle_endtag(self, tag):
+            if tag == 'section': self.page = None
+    parser = Pages()
+    parser.feed((Path(__file__).resolve().parents[1] / 'web/index.html').read_text())
+    for element, page in [('videos','tasks'), ('task-history','tasks'), ('feature-history','tasks'), ('restore','backup'), ('webdav-settings','backup'), ('service-log','logs'), ('event-log','logs'), ('emby-settings','emby'), ('watch-dir','monitor')]:
+        assert parser.locations[element] == page
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='Node.js is unavailable')
+def test_log_filter_keeps_only_requested_severity():
+    root = Path(__file__).resolve().parents[1]
+    script = r'''
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const source = fs.readFileSync('web/app.js', 'utf8');
+const code = source.slice(source.indexOf('let currentLogs=[];'), source.indexOf('async function refreshTasks'));
+function element(){return {children:[],replaceChildren(){this.children=[]},append(child){this.children.push(child)}}}
+const els = {'service-log':element(),'event-log':element(),'log-level':{value:'WARNING'}};
+const ctx = {$: id=>els[id],document:{createElement:element},text:(el,value)=>{el.textContent=value}};
+vm.createContext(ctx); vm.runInContext(code,ctx);
+ctx.renderLogs({logs:[{time:1,level:'DEBUG',message:'debug'},{time:2,level:'INFO',message:'info'},{time:3,level:'ERROR',message:'error'}]});
+assert.strictEqual(els['service-log'].children.length,1);
+assert(els['service-log'].children[0].textContent.includes('ERROR'));
+els['log-level'].value='DEBUG';ctx.renderServiceLogs();assert.strictEqual(els['service-log'].children.length,3);
+'''
+    subprocess.run(['node', '-e', script], cwd=root, check=True)

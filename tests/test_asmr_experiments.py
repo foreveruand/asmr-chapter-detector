@@ -2,7 +2,7 @@ import json
 
 import numpy as np
 
-from src.asmr_evaluation import evaluate
+from src.asmr_evaluation import evaluate, precision_lower_bound
 from src.asmr_matching import compare, sample_vector
 from src.asmr_segments import evidence_windows, merge_windows
 
@@ -31,6 +31,15 @@ def test_evaluation_uses_only_other_recordings_and_same_profile():
     assert result['labels']['tap']['tn'] == 1
     assert result['skipped_no_other_recording_positive'] == 1
     assert result['labels']['tap']['recall'] == 1
+    assert result['profiles'][1]['tap']['recordings'] == 3
+    assert result['profiles'][1]['tap']['precision_lower_95'] < 1
+    assert '不能用于自动写入' in result['limitations']
+
+
+def test_precision_lower_bound_requires_predictions():
+    assert precision_lower_bound(0, 0) is None
+    assert precision_lower_bound(0, 1) == 0
+    assert 0.94 < precision_lower_bound(100, 0) < 1
 
 
 def test_evidence_smoothing_and_interval_merge():

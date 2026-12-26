@@ -5,10 +5,21 @@ The threshold is experimental, not a calibrated confidence or production rule.
 """
 import argparse
 import json
+import math
 import sqlite3
 from pathlib import Path
 
 from src.asmr_matching import compare, sample_vector
+
+
+def precision_lower_bound(tp, fp):
+    """95% Wilson lower bound for the observed sample-level precision."""
+    total = tp + fp
+    if not total:
+        return None
+    z = 1.959963984540054
+    p = tp / total
+    return max(0.0, (p + z * z / (2 * total) - z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total))) / (1 + z * z / total))
 
 
 def evaluate(rows, threshold):
@@ -18,6 +29,7 @@ def evaluate(rows, threshold):
         if vector is not None and row['label'] and row['review'] in ('correct', 'missed', 'false_positive'):
             samples.append({**dict(row), 'vector': vector})
     counts = {}
+    profiles = {}
     skipped = 0
     for sample in samples:
         refs = [r for r in samples if r['profile_id'] == sample['profile_id'] and r['video_id'] != sample['video_id']]
@@ -28,13 +40,22 @@ def evaluate(rows, threshold):
         predicted = matches['positive'] <= threshold and matches['positive'] < matches.get('negative', float('inf'))
         truth = sample['review'] != 'false_positive'
         group = counts.setdefault(sample['label'], {'tp': 0, 'fp': 0, 'fn': 0, 'tn': 0})
-        group['tp' if predicted and truth else 'fp' if predicted else 'fn' if truth else 'tn'] += 1
-    for group in counts.values():
+        result = 'tp' if predicted and truth else 'fp' if predicted else 'fn' if truth else 'tn'
+        group[result] += 1
+        profile = profiles.setdefault(sample['profile_id'], {})
+        profile_group = profile.setdefault(sample['label'], {'tp': 0, 'fp': 0, 'fn': 0, 'tn': 0, 'recordings': set()})
+        profile_group[result] += 1
+        profile_group['recordings'].add(sample['video_id'])
+    for group in list(counts.values()) + [group for profile in profiles.values() for group in profile.values()]:
         tp, fp, fn = group['tp'], group['fp'], group['fn']
         group['precision'] = tp / (tp + fp) if tp + fp else None
+        group['precision_lower_95'] = precision_lower_bound(tp, fp)
         group['recall'] = tp / (tp + fn) if tp + fn else None
         group['false_positive_rate'] = fp / (fp + group['tn']) if fp + group['tn'] else None
-    return {'method': 'leave-one-recording-out-v1', 'threshold': threshold, 'samples': len(samples), 'skipped_no_other_recording_positive': skipped, 'labels': counts}
+        if 'recordings' in group:
+            group['recordings'] = len(group['recordings'])
+    return {'method': 'leave-one-recording-out-v1', 'threshold': threshold, 'samples': len(samples), 'skipped_no_other_recording_positive': skipped, 'labels': counts, 'profiles': profiles,
+            'limitations': '仅评估已有标注样本，不评估实际候选生成、未标注片段或章节边界；样本可能相关，置信下限不代表线上保证，不能用于自动写入。'}
 
 
 def main():

@@ -149,6 +149,16 @@ class WebTests(unittest.TestCase):
         self.assertNotIn('/path/private.py', web.SERVICE_LOGS[-1]['message'])
         self.assertIn('ValueError', web.SERVICE_LOGS[-1]['message'])
 
+    def test_http_log_levels_exclude_urls(self):
+        import logging
+        handler = object.__new__(web.Handler)
+        with self.assertLogs(level='DEBUG') as captured:
+            handler.log_message('%s %s %s', 'GET /private?token=secret', '200', '-')
+            handler.log_message('%s %s %s', 'GET /private', '404', '-')
+            handler.log_message('%s %s %s', 'GET /private', '500', '-')
+        self.assertEqual([r.levelno for r in captured.records], [logging.DEBUG, logging.WARNING, logging.ERROR])
+        self.assertEqual([r.getMessage() for r in captured.records], ['HTTP 200', 'HTTP 404', 'HTTP 500'])
+
     def test_ocr_candidate_uses_real_ffmpeg_frames(self):
         import imageio_ffmpeg
         from src import asmr_detector
@@ -337,6 +347,12 @@ class WebTests(unittest.TestCase):
             config = json.load(result)['settings']
             self.assertEqual(config['watch_dir'], str(self.root))
             self.assertFalse(config['scan_subdirectories'])
+        req = urllib.request.Request(base + '/api/settings', data=json.dumps({'emby_threshold': 3}).encode(), headers={'Authorization':auth, 'X-ASMR-Request':'1'}, method='POST')
+        with urllib.request.urlopen(req) as result:
+            self.assertTrue(json.load(result)['ok'])
+        with web.connect() as db:
+            config = web.settings(db)
+            self.assertEqual((config['watch_dir'], config['mode'], config['emby_threshold']), (str(self.root), 'manual', 3))
         payload = json.dumps({'watch_dir': str(self.root), 'mode':'manual', 'schedule':'03:00',
                               'webdav_url':'https://example.invalid/dav', 'webdav_user':'test',
                               'webdav_password':'sample-credential', 'emby_token':'sample-token', 'scan_subdirectories': True}).encode()

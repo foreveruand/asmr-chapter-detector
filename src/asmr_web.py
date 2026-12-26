@@ -729,7 +729,13 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "ASMRReview"
 
     def log_message(self, fmt, *args):
-        logging.info("HTTP %s", args[1] if len(args) > 1 else "request")
+        try:
+            status = int(args[1])
+        except (IndexError, TypeError, ValueError):
+            logging.debug("HTTP 请求日志")
+            return
+        level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.DEBUG
+        logging.log(level, "HTTP %d", status)
 
     def authorized(self):
         auth = self.headers.get("Authorization", "")
@@ -925,13 +931,13 @@ class Handler(BaseHTTPRequestHandler):
             response = {"ok": True}
             with LOCK, connect() as db:
                 if self.path == "/api/settings":
-                    mode, schedule = data.get("mode"), data.get("schedule", "03:00")
-                    root = data.get("watch_dir", "").strip()
+                    config = settings(db)
+                    mode, schedule = data.get("mode", config['mode']), data.get("schedule", config['schedule'])
+                    root = data.get("watch_dir", config['watch_dir']).strip()
                     if mode not in ("manual", "realtime", "scheduled") or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", schedule):
                         raise ValueError("监测模式或时间无效")
                     if root and not Path(root).is_dir():
                         raise ValueError("录播目录不存在")
-                    config = settings(db)
                     if 'emby_auto' in data:
                         if not isinstance(data['emby_auto'], bool):
                             raise ValueError('自动写入设置无效')
@@ -1035,11 +1041,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bind", default=os.getenv("ASMR_WEB_BIND", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("ASMR_WEB_PORT", "8787")))
+    parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"), default=os.getenv("ASMR_WEB_LOG_LEVEL", "INFO").upper())
     args = parser.parse_args()
     password = os.getenv("ASMR_WEB_PASSWORD", "")
     if len(password) < 16 or not password.isascii() or ":" in password:
         parser.error("ASMR_WEB_PASSWORD 必须是至少 16 位 ASCII 字符，且不能包含冒号")
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=getattr(logging, args.log_level))
     logging.getLogger().addHandler(WebLogHandler())
     init()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)

@@ -29,3 +29,4 @@ test-audio/
 *.db-wal
 *.db-shm
 *.zip
+uv.lock
