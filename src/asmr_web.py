@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import secrets as token_secrets
 import sqlite3
 import subprocess
 import tempfile
@@ -57,6 +58,8 @@ def migrate_schema(db):
     db.executescript(SCHEMA)
     if "feature_revision" not in {row[1] for row in db.execute("PRAGMA table_info(segments)")}:
         db.execute("ALTER TABLE segments ADD COLUMN feature_revision INTEGER NOT NULL DEFAULT 0")
+    if "review_batch" not in {row[1] for row in db.execute("PRAGMA table_info(segments)")}:
+        db.execute("ALTER TABLE segments ADD COLUMN review_batch TEXT")
 
 
 def init():
@@ -109,6 +112,7 @@ def settings(db):
     return {"watch_dir": data.get("watch_dir", legacy.get("watch_dir", os.getenv("ASMR_WATCH_DIR", ""))),
             "mode": data.get("mode", legacy.get("mode", "manual")),
             "schedule": data.get("schedule", legacy.get("schedule", "03:00")),
+            "scan_subdirectories": data.get("scan_subdirectories", False),
             "temp_dir": data.get("temp_dir", os.getenv("ASMR_TEMP_DIR", "")),
             "ffmpeg": data.get("ffmpeg", os.getenv("ASMR_FFMPEG", "")),
             "webdav_url": data.get("webdav_url", os.getenv("ASMR_WEBDAV_URL", "")),
@@ -117,13 +121,13 @@ def settings(db):
             "emby_db": data.get("emby_db", os.getenv("EMBY_DB", ""))}
 
 
-def media_files(root):
+def media_files(root, scan_subdirectories=False):
     """List up to 2000 accessible files, without traversing symlinked directories."""
     root = Path(root).resolve(strict=True)
     result = []
     visited = 0
     for directory, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and not (Path(directory) / d).is_symlink())
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and not (Path(directory) / d).is_symlink()) if scan_subdirectories else []
         visited += 1
         if visited > 500:
             break
@@ -234,7 +238,7 @@ def scan_job(video_id):
     from src.asmr_report import scan, stereo_candidates
     with LOCK, connect() as db:
         video, path = safe_video(db, video_id)
-        reference = db.execute("SELECT s.features,s.label,s.review FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND s.features IS NOT NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"],)).fetchall() if video["profile_id"] else []
+        reference = db.execute("SELECT s.features,s.label,s.review FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"],)).fetchall() if video["profile_id"] else []
         boundary_refs = db.execute("SELECT b.vector FROM boundary_samples b JOIN segments s ON s.id=b.segment_id JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.review IN ('correct','missed') ORDER BY s.id DESC LIMIT 100", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
         db.execute("UPDATE videos SET status='running',updated=? WHERE id=?", (time.time(), video_id))
     features, impacts = scan(str(path), ffmpeg())
@@ -270,7 +274,13 @@ def scan_job(video_id):
             if library is not None:
                 dist = np.sqrt(np.sum(((library - features[min(int(start), len(features)-1)]) / scale) ** 2, axis=1))
                 best = int(np.argmin(dist))
-                suggestion = json.dumps({"nearest_label": reference_owners[best]["label"], "nearest_review": reference_owners[best]["review"], "distance": round(float(dist[best]), 3)}, ensure_ascii=False)
+                matches = {}
+                for category, reviews in (("positive", ("correct", "missed")), ("negative", ("false_positive",))):
+                    indices = [i for i, owner in enumerate(reference_owners) if owner["review"] in reviews]
+                    if indices:
+                        index = min(indices, key=lambda i: dist[i])
+                        matches[category] = {"label": reference_owners[index]["label"], "distance": round(float(dist[index]), 3)}
+                suggestion = json.dumps({"nearest_label": reference_owners[best]["label"], "nearest_review": reference_owners[best]["review"], "distance": round(float(dist[best]), 3), "matches": matches}, ensure_ascii=False)
             rows.append((video_id, start, end, kind, suggestion))
         for item in boundary:
             start = item["seconds"]
@@ -288,7 +298,7 @@ def feature_job(segment_id, revision=None):
     from src.asmr_boundary import signature
     with LOCK, connect() as db:
         segment = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
-        if not segment or segment["review"] not in ("correct", "false_positive", "missed") or (revision is not None and revision != segment["feature_revision"]):
+        if not segment or segment["review_batch"] is not None or segment["review"] not in ("correct", "false_positive", "missed") or (revision is not None and revision != segment["feature_revision"]):
             return
         revision = segment["feature_revision"]
         _, path = safe_video(db, segment["video_id"])
@@ -342,7 +352,7 @@ def scheduler():
             if run and conf["watch_dir"]:
                 if conf["mode"] == "scheduled":
                     last_day = now.strftime("%Y-%m-%d")
-                for relative in media_files(conf["watch_dir"]):
+                for relative in media_files(conf["watch_dir"], conf["scan_subdirectories"]):
                     try:
                         enqueue(Path(conf["watch_dir"]) / relative)
                     except (OSError, ValueError):
@@ -383,10 +393,10 @@ def restore(blob):
             if version not in (1, 2) or (version == 2 and "settings.json" not in names):
                 raise ValueError("备份版本不支持")
             restored_config = json.loads(archive.read("settings.json")) if version == 2 else None
-            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in restored_config.items())):
+            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or (not isinstance(v, bool) if k == "scan_subdirectories" else not isinstance(v, str)) for k, v in restored_config.items())):
                 raise ValueError("备份配置无效")
             if restored_config is not None:
-                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db"}
+                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db", "scan_subdirectories"}
                 if set(restored_config) - allowed:
                     raise ValueError("备份配置包含未知项目")
                 validate_url(restored_config.get("webdav_url", ""), ("https",))
@@ -520,6 +530,21 @@ class Handler(BaseHTTPRequestHandler):
                     rows = db.execute(f"SELECT s.id,s.video_id,s.start,s.end,s.kind,s.review,s.label,s.note,s.source,s.suggestion,CASE WHEN s.features IS NULL THEN 0 ELSE 1 END has_features,v.path,p.name profile FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN profiles p ON p.id=v.profile_id WHERE s.video_id=? {condition} ORDER BY s.start,s.id LIMIT 100 OFFSET ?", (video_id, page * 100)).fetchall()
                     self.send_data(200, {"segments": [dict(r) for r in rows], "total": total, "page": page})
                     return
+                if url.path == "/api/timeline":
+                    video_id = int(query["video_id"][0])
+                    if not db.execute("SELECT 1 FROM videos WHERE id=?", (video_id,)).fetchone():
+                        raise ValueError("录播不存在")
+                    total = db.execute("SELECT count(*) FROM segments WHERE video_id=?", (video_id,)).fetchone()[0]
+                    rows = db.execute("SELECT s.id,s.video_id,s.start,s.end,s.kind,s.review,s.label,s.note,s.source,s.suggestion,v.path,p.name profile FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN profiles p ON p.id=v.profile_id WHERE s.video_id=? ORDER BY s.start,s.id LIMIT 5000", (video_id,)).fetchall()
+                    self.send_data(200, {"segments": [dict(r) for r in rows], "total": total, "truncated": total > len(rows)})
+                    return
+                if url.path == "/api/annotations-export":
+                    video_id = int(query["video_id"][0])
+                    if not db.execute("SELECT 1 FROM videos WHERE id=?", (video_id,)).fetchone():
+                        raise ValueError("录播不存在")
+                    rows = db.execute("SELECT start,end,kind,review,label,note,source FROM segments WHERE video_id=? ORDER BY start,id", (video_id,)).fetchall()
+                    self.send_data(200, {"format": 1, "video_id": video_id, "segments": [dict(r) for r in rows]}, extra={"Content-Disposition": 'attachment; filename="annotations.json"'})
+                    return
                 if url.path == "/api/profile-samples":
                     profile_id = int(query["profile_id"][0])
                     page = max(0, int(query.get("page", ["0"])[0]))
@@ -531,8 +556,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_data(200, {"samples": [dict(r) for r in rows], "total": total, "page": page})
                     return
                 if url.path == "/api/files":
-                    root = settings(db)["watch_dir"]
-                    files = [] if not root else media_files(root)
+                    config = settings(db)
+                    root = config["watch_dir"]
+                    files = [] if not root else media_files(root, config["scan_subdirectories"])
                     self.send_data(200, files)
                     return
                 if url.path in ("/api/audio", "/api/evidence"):
@@ -584,6 +610,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_data(200, {"id": video_id})
                 return
             feature_id = None
+            response = {"ok": True}
             with LOCK, connect() as db:
                 if self.path == "/api/settings":
                     mode, schedule = data.get("mode"), data.get("schedule", "03:00")
@@ -593,6 +620,10 @@ class Handler(BaseHTTPRequestHandler):
                     if root and not Path(root).is_dir():
                         raise ValueError("录播目录不存在")
                     config = settings(db)
+                    if "scan_subdirectories" in data:
+                        if not isinstance(data["scan_subdirectories"], bool):
+                            raise ValueError("子目录扫描设置无效")
+                        config["scan_subdirectories"] = data["scan_subdirectories"]
                     config.update({"mode": mode, "schedule": schedule, "watch_dir": str(Path(root).resolve()) if root else ""})
                     for key in ("temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db"):
                         if key in data:
@@ -626,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
                         row = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
                         if not row:
                             raise ValueError("片段不存在")
-                        db.execute("UPDATE segments SET start=?,end=?,review=?,label=?,note=?,features=NULL,feature_revision=feature_revision+1 WHERE id=?", (start, end, review, label, note, segment_id))
+                        db.execute("UPDATE segments SET start=?,end=?,review=?,label=?,note=?,features=NULL,feature_revision=feature_revision+1,review_batch=NULL WHERE id=?", (start, end, review, label, note, segment_id))
                         db.execute("DELETE FROM boundary_samples WHERE segment_id=?", (segment_id,))
                     else:
                         video_id = int(data["video_id"])
@@ -634,6 +665,23 @@ class Handler(BaseHTTPRequestHandler):
                         segment_id = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,note,source) VALUES(?,?,?,'manual',?,?,?,'manual')", (video_id, start, end, review, label, note)).lastrowid
                     if review != "uncertain":
                         feature_id = (segment_id, db.execute("SELECT feature_revision FROM segments WHERE id=?", (segment_id,)).fetchone()[0])
+                elif self.path == "/api/review-batch":
+                    video_id, expected = int(data["video_id"]), int(data["count"])
+                    db.execute("BEGIN IMMEDIATE")
+                    if not db.execute("SELECT 1 FROM videos WHERE id=?", (video_id,)).fetchone():
+                        raise ValueError("录播不存在")
+                    count = db.execute("SELECT count(*) FROM segments WHERE video_id=? AND review='pending'", (video_id,)).fetchone()[0]
+                    if count != expected or count <= 0:
+                        raise ValueError("待复核数量已变化，请刷新")
+                    batch = token_secrets.token_hex(16)
+                    db.execute("UPDATE segments SET review='false_positive',review_batch=?,feature_revision=feature_revision+1 WHERE video_id=? AND review='pending'", (batch, video_id))
+                    response = {"ok": True, "batch": batch, "count": count}
+                elif self.path == "/api/review-batch-undo":
+                    video_id, batch = int(data["video_id"]), data["batch"]
+                    if not isinstance(batch, str) or not re.fullmatch(r"[0-9a-f]{32}", batch):
+                        raise ValueError("批次无效")
+                    result = db.execute("UPDATE segments SET review='pending',review_batch=NULL,feature_revision=feature_revision+1 WHERE video_id=? AND review='false_positive' AND review_batch=?", (video_id, batch))
+                    response = {"ok": True, "count": result.rowcount}
                 elif self.path == "/api/profile-sample-delete":
                     segment_id, profile_id, revision = int(data["id"]), int(data["profile_id"]), int(data["revision"])
                     row = db.execute("SELECT s.feature_revision,s.features,EXISTS(SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id) has_boundary FROM segments s JOIN videos v ON v.id=s.video_id WHERE s.id=? AND v.profile_id=?", (segment_id, profile_id)).fetchone()
@@ -646,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if feature_id is not None:
                 WORK.put(("feature", feature_id))
-            self.send_data(200, {"ok": True})
+            self.send_data(200, response)
         except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, zipfile.BadZipFile, urllib.error.URLError) as exc:
             logging.warning("POST failed: %s", type(exc).__name__)
             self.send_data(400, {"error": "操作失败，请检查输入、配置或服务日志"})

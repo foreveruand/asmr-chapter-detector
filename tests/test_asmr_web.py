@@ -52,9 +52,12 @@ class WebTests(unittest.TestCase):
         outside = self.root / 'outside.flac'; outside.write_bytes(b'audio')
         (nested / 'link.flac').symlink_to(outside)
         (folder / 'outside-dir').symlink_to(self.root, target_is_directory=True)
-        self.assertEqual(web.media_files(folder), ['sub/audio.flac'])
+        (folder / 'top.flac').write_bytes(b'audio')
+        self.assertEqual(web.media_files(folder), ['top.flac'])
+        self.assertEqual(web.media_files(folder, True), ['top.flac', 'sub/audio.flac'])
 
     def test_backup_restore_preserves_snapshot(self):
+        web.private_json(web.config_file(), {'scan_subdirectories': True})
         with web.connect() as db:
             db.execute("INSERT INTO profiles(platform,name) VALUES('example','one')")
         backup = web.backup_bytes()
@@ -66,6 +69,7 @@ class WebTests(unittest.TestCase):
         web.restore(backup)
         with web.connect() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM profiles').fetchone()[0], 1)
+            self.assertTrue(web.settings(db)['scan_subdirectories'])
         self.assertTrue((web.DATA / 'before-restore.db').exists())
         invalid = io.BytesIO()
         with zipfile.ZipFile(invalid, 'w') as archive:
@@ -211,10 +215,12 @@ class WebTests(unittest.TestCase):
             self.assertTrue(json.load(result)['ok'])
         req = urllib.request.Request(base + '/api/state', headers={'Authorization':auth})
         with urllib.request.urlopen(req) as result:
-            self.assertEqual(json.load(result)['settings']['watch_dir'], str(self.root))
+            config = json.load(result)['settings']
+            self.assertEqual(config['watch_dir'], str(self.root))
+            self.assertFalse(config['scan_subdirectories'])
         payload = json.dumps({'watch_dir': str(self.root), 'mode':'manual', 'schedule':'03:00',
                               'webdav_url':'https://example.invalid/dav', 'webdav_user':'test',
-                              'webdav_password':'sample-credential', 'emby_token':'sample-token'}).encode()
+                              'webdav_password':'sample-credential', 'emby_token':'sample-token', 'scan_subdirectories': True}).encode()
         req = urllib.request.Request(base + '/api/settings', data=payload, headers={'Authorization':auth, 'X-ASMR-Request':'1'}, method='POST')
         with urllib.request.urlopen(req) as result:
             self.assertTrue(json.load(result)['ok'])
@@ -228,6 +234,7 @@ class WebTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(web.backup_bytes())) as archive:
             self.assertNotIn(b'sample-credential', archive.read('settings.json'))
             self.assertNotIn(b'sample-token', archive.read('settings.json'))
+            self.assertTrue(json.loads(archive.read('settings.json'))['scan_subdirectories'])
         nested = self.root / 'sub'; nested.mkdir()
         audio = nested / 'sample.flac'; audio.write_bytes(b'data')
         os.utime(audio, (time.time()-300, time.time()-300))
@@ -269,8 +276,17 @@ class WebTests(unittest.TestCase):
         reviewed = get(f'/api/segments?video_id={video}&status=reviewed&page=0')
         self.assertEqual((reviewed['total'], len(reviewed['segments'])), (3, 3))
         self.assertEqual(get(f'/api/segments?video_id={video}&status=all')['total'], 108)
+        timeline = get(f'/api/timeline?video_id={video}')
+        self.assertEqual((timeline['total'], len(timeline['segments']), timeline['truncated']), (108, 108, False))
+        self.assertEqual({s['review'] for s in timeline['segments']}, {'pending', 'correct'})
+        self.assertTrue(all(s['video_id'] == video for s in timeline['segments']))
+        exported = get(f'/api/annotations-export?video_id={video}')
+        self.assertEqual((exported['format'], len(exported['segments'])), (1, 108))
+        self.assertNotIn('path', exported['segments'][0])
         with self.assertRaises(urllib.error.HTTPError):
             get(f'/api/segments?video_id={video}&status=invalid')
+        with self.assertRaises(urllib.error.HTTPError):
+            get('/api/timeline?video_id=999999')
 
     def test_profile_samples_delete_and_stale_feature_job(self):
         from types import SimpleNamespace
@@ -330,6 +346,54 @@ class WebTests(unittest.TestCase):
             db.execute('CREATE TABLE segments(id INTEGER PRIMARY KEY)')
             web.migrate_schema(db)
             self.assertIn('feature_revision', [row[1] for row in db.execute('PRAGMA table_info(segments)')])
+
+    def test_batch_review_and_undo_preserve_individual_edits(self):
+        with web.connect() as db:
+            video = db.execute("INSERT INTO videos(path,size,mtime,updated) VALUES('one',1,1,1)").lastrowid
+            other = db.execute("INSERT INTO videos(path,size,mtime,updated) VALUES('two',1,1,1)").lastrowid
+            db.executemany("INSERT INTO segments(video_id,start,end,kind,review) VALUES(?,0,1,'impact',?)", [(video, 'pending')] * 105 + [(video, 'correct'), (other, 'pending')])
+        server = web.ThreadingHTTPServer(('127.0.0.1', 0), web.Handler)
+        server.password = 'example-password-long'
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        auth = 'Basic ' + base64.b64encode(b'admin:example-password-long').decode()
+        def post(path, data):
+            request = urllib.request.Request(base + path, data=json.dumps(data).encode(), headers={'Authorization': auth, 'X-ASMR-Request': '1'})
+            with urllib.request.urlopen(request) as result:
+                return json.load(result)
+        with self.assertRaises(urllib.error.HTTPError):
+            post('/api/review-batch', {'video_id': video, 'count': 104})
+        with patch.object(web.WORK, 'put') as put:
+            batch = post('/api/review-batch', {'video_id': video, 'count': 105})
+            self.assertEqual(batch['count'], 105)
+            put.assert_not_called()
+            with web.connect() as db:
+                segment = db.execute("SELECT id FROM segments WHERE review_batch=? LIMIT 1", (batch['batch'],)).fetchone()[0]
+            post('/api/segment', {'id': segment, 'start': 0, 'end': 1, 'review': 'correct'})
+            self.assertEqual(post('/api/review-batch-undo', {'video_id': video, 'batch': batch['batch']})['count'], 104)
+        with web.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM segments WHERE video_id=? AND review='pending'", (video,)).fetchone()[0], 104)
+            self.assertEqual(db.execute("SELECT count(*) FROM segments WHERE video_id=? AND review='correct'", (video,)).fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM segments WHERE video_id=? AND review='pending'", (other,)).fetchone()[0], 1)
+
+    def test_both_positive_and_negative_distances_are_visible(self):
+        import numpy as np
+        from src import asmr_report
+        folder = self.root / 'recordings'; folder.mkdir()
+        audio = folder / 'recording.flac'; audio.write_bytes(b'fake')
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+            profile = db.execute("INSERT INTO profiles(platform,name) VALUES('test','one')").lastrowid
+            video = db.execute("INSERT INTO videos(path,profile_id,size,mtime,updated) VALUES(?,?,1,1,1)", (str(audio), profile)).lastrowid
+            db.executemany("INSERT INTO segments(video_id,start,end,kind,review,label,features) VALUES(?,0,1,'manual',?,?,?)", [(video, 'correct', 'positive', json.dumps([1]*8)), (video, 'false_positive', 'negative', json.dumps([0]*8))])
+        with patch.object(asmr_report, 'scan', return_value=(np.zeros((3, 8)), [(1, 2)])), patch.object(asmr_report, 'stereo_candidates', return_value=[]), patch.object(web, 'ffmpeg', return_value='ffmpeg'):
+            web.scan_job(video)
+        with web.connect() as db:
+            suggestion = json.loads(db.execute("SELECT suggestion FROM segments WHERE kind='impact'").fetchone()[0])
+        self.assertEqual(suggestion['matches']['positive']['label'], 'positive')
+        self.assertEqual(suggestion['matches']['negative']['label'], 'negative')
+        self.assertLess(suggestion['matches']['negative']['distance'], suggestion['matches']['positive']['distance'])
 
 
 if __name__ == '__main__':

@@ -19,8 +19,8 @@ function curveChart(name, points, xLabel, connect=true){
 }
 function formatTime(value) {
   const n=Number(value); if(!Number.isFinite(n) || n<0) return '';
-  const whole=Math.floor(n), fraction=String(n).includes('.') ? '.'+String(n).split('.')[1] : '';
-  return `${String(Math.floor(whole/3600)).padStart(2,'0')}:${String(Math.floor(whole/60)%60).padStart(2,'0')}:${String(whole%60).padStart(2,'0')}${fraction}`;
+  const whole=Math.floor(n);
+  return `${String(Math.floor(whole/3600)).padStart(2,'0')}:${String(Math.floor(whole/60)%60).padStart(2,'0')}:${String(whole%60).padStart(2,'0')}`;
 }
 function parseTime(value) {
   value=value.trim(); let match;
@@ -33,6 +33,9 @@ function parseTime(value) {
 ['start','end','manual-start','manual-end'].forEach(id=>$(id).addEventListener('blur',()=>{if($(id).value.trim())try{$(id).value=formatTime(parseTime($(id).value))}catch{}}));
 const settingsCard=$('settings-save').parentElement;
 const extra=document.createElement('div');
+const subdirectoriesLabel=document.createElement('label'), subdirectories=document.createElement('input');
+subdirectories.id='scan-subdirectories';subdirectories.type='checkbox';subdirectoriesLabel.append(subdirectories,' 扫描子文件夹');extra.append(subdirectoriesLabel);
+settingsCard.querySelector('p').textContent='最多遍历 500 个目录、2000 个文件；最近 120 秒有修改的文件暂不分析。默认单任务串行；未校准的候选不会写入 Emby。';
 function settingsField(id, title, type='text', placeholder='') {const l=document.createElement('label');l.textContent=title;const input=document.createElement('input');input.id=id;input.type=type;input.placeholder=placeholder;l.append(input);extra.append(l);}
 settingsField('temp-dir','录制临时目录（可选）');
 settingsField('ffmpeg','FFmpeg 路径（留空使用内置）');
@@ -45,6 +48,19 @@ settingsField('emby-token','Emby Token（留空保留已有值）','password');
 settingsCard.insertBefore(extra,$('settings-save'));
 const secretNote=document.createElement('p');secretNote.className='muted';secretNote.textContent='凭据以本地文件权限 0600 保存，不包含在备份中；请只通过可信加密网络访问此页面。';settingsCard.append(secretNote);
 const text = (el, value) => { el.textContent = value == null ? '' : String(value); };
+const timelineCard=document.createElement('div'), timelineTitle=document.createElement('h3'), timelineNote=document.createElement('p'), timeline=document.createElement('div'), timelineExport=document.createElement('a');
+timelineCard.className='card';timelineTitle.textContent='节目时间线';timelineNote.className='muted';timeline.className='timeline';timelineExport.className='button';timelineExport.textContent='导出当前录播标注';timelineCard.append(timelineTitle,timelineNote,timeline,timelineExport);document.querySelector('#review .columns').before(timelineCard);
+let timelineRequest=0;
+function renderTimeline(segments, truncated){
+  timeline.replaceChildren();
+  const extent=Math.max(1,...segments.map(s=>s.end));
+  text(timelineNote,`按标注最晚结束时间 ${formatTime(extent)} 缩放，并非录播总时长；实线为人工确认，虚线为候选或未确认。点击片段试听和编辑。${truncated?'仅显示前 5000 条。':''}`);
+  if(!segments.length){text(timeline,'暂无标注或候选');return}
+  const lanes=[];
+  segments.forEach(s=>{let lane=lanes.find(x=>x.end<=s.start);if(!lane){lane={end:0,items:[]};lanes.push(lane)}lane.items.push(s);lane.end=s.end});
+  lanes.forEach(lane=>{const row=document.createElement('div');row.className='timeline-lane';lane.items.forEach(s=>{const b=document.createElement('button'),label=s.label || kinds[s.kind] || '候选';let hash=0;for(const ch of label)hash=(hash*31+ch.codePointAt(0))%360;b.className='timeline-item '+(['correct','missed'].includes(s.review)?'confirmed':'unconfirmed');b.style.left=(100*s.start/extent)+'%';b.style.width=Math.max(.4,100*(s.end-s.start)/extent)+'%';b.style.backgroundColor=`hsl(${hash} 42% 42%)`;b.title=`${label} · ${reviews[s.review] || s.review} · ${formatTime(s.start)} – ${formatTime(s.end)}`;b.setAttribute('aria-label',b.title);b.onclick=()=>selectSegment(s);row.append(b)});timeline.append(row)});
+}
+async function loadTimeline(){const id=videoId,token=++timelineRequest;timelineExport.hidden=!id;if(!id){timelineExport.removeAttribute('href');renderTimeline([],false);return}timelineExport.href=`/api/annotations-export?video_id=${id}`;const result=await api(`/api/timeline?video_id=${id}`);if(token===timelineRequest&&id===videoId)renderTimeline(result.segments,result.truncated)}
 function notify(message) { text($('message'), message); }
 async function api(path, data, binary = false) {
   const options = data === undefined ? {} : {method:'POST', headers:{'X-ASMR-Request':'1', 'Content-Type':binary ? 'application/zip' : 'application/json'}, body:binary ? data : JSON.stringify(data)};
@@ -59,11 +75,11 @@ document.querySelectorAll('[data-page]').forEach(button => button.onclick = () =
 });
 function option(select, value, name) { const el = document.createElement('option'); el.value=value; text(el,name); select.append(el); }
 function selectSegment(segment) {
-  selected=segment; localStorage.setItem('review-segment',String(segment.id)); text($('segment-info'), `${segment.profile || '未匹配主播'} · ${filename(segment.path)} · ${kinds[segment.kind] || '候选片段'}`);
+  selected=segment; localStorage.setItem('review-segment',String(segment.id)); text($('segment-info'), `${segment.profile || '未匹配主播'} · ${filename(segment.path)} · ${segment.kind==='start_boundary'||segment.label==='ASMR正式开始'?'特殊时间点（开始时间）':kinds[segment.kind] || '节目区间'}`);
   text($('position'), reviews[segment.review] || segment.review);
   $('start').value=formatTime(segment.start); $('end').value=formatTime(segment.end); $('label').value=segment.label || (segment.kind==='start_boundary' ? 'ASMR正式开始' : ''); $('note').value=segment.note;
   $('audio').src=`/api/audio?id=${segment.id}`;
-  let hint='暂无相似样本'; if(segment.suggestion) { try {const s=JSON.parse(segment.suggestion);hint=`最近样本：${s.nearest_label || '未分类'} · ${s.nearest_review} · 距离 ${s.distance}（非概率）`;} catch {} }
+  let hint='暂无相似样本'; if(segment.suggestion) { try {const s=JSON.parse(segment.suggestion),m=s.matches;hint=m?['positive','negative'].filter(k=>m[k]).map(k=>`${k==='positive'?'正确样本':'误报样本'}：${m[k].label || '未分类'} · 距离 ${m[k].distance}`).join('；')+ '（距离非概率，不自动降级）':`最近样本：${s.nearest_label || '未分类'} · ${s.nearest_review} · 距离 ${s.distance}（非概率）`;} catch {} }
   text($('suggestion'), hint);
   renderSegments();
 }
@@ -75,25 +91,32 @@ function renderSegments(){
   text($('page-info'),`${segmentTotal ? page+1 : 0} / ${Math.ceil(segmentTotal/100)}`);$('prev-page').disabled=page===0;$('next-page').disabled=(page+1)*100>=segmentTotal;
 }
 async function loadSegments(restore=false){
-  localStorage.setItem('review-page',String(page));const token=++requestId;if(!videoId){state.segments=[];segmentTotal=0;renderSegments();return}
+  localStorage.setItem('review-page',String(page));const token=++requestId;if(!videoId){state.segments=[];segmentTotal=0;renderSegments();await loadTimeline();return}
   const result=await api(`/api/segments?video_id=${videoId}&status=${filter}&page=${page}`);if(token!==requestId)return;
   segmentTotal=result.total;if(page>0 && page*100>=segmentTotal){page=Math.max(0,Math.ceil(segmentTotal/100)-1);return loadSegments(restore)}
   state.segments=result.segments;
   let target=state.segments.find(x=>x.id===selected?.id);
   if(!target && restore) target=state.segments.find(x=>x.id===Number(localStorage.getItem('review-segment')));
   if(target || state.segments.length)selectSegment(target || state.segments[0]);else{selected=null;$('audio').removeAttribute('src');$('audio').load();text($('position'),'无片段');text($('segment-info'),'当前列表没有片段');renderSegments()}
+  await loadTimeline();
 }
 function render() {
   text($('pending'),state.videos.reduce((n,v)=>n+v.pending_count,0));text($('reviewed'),state.videos.reduce((n,v)=>n+v.reviewed_count,0));text($('total'),state.videos.length);
   if(!state.videos.some(v=>v.id===videoId))videoId=state.videos[0]?.id || null;
+  bulkButton.disabled=!(state.videos.find(v=>v.id===videoId)?.pending_count);undoButton.disabled=!localStorage.getItem('review-batch-'+videoId);
   $('recordings').replaceChildren();state.videos.forEach(v=>{const b=document.createElement('button'), name=document.createElement('strong'), meta=document.createElement('span');b.className='item'+(v.id===videoId?' active':'');text(name,filename(v.path));text(meta,`${v.profile || '未匹配主播'} · 待复核 ${v.pending_count} · 已复核 ${v.reviewed_count}`);b.append(name,meta);b.onclick=()=>action(async()=>{videoId=v.id;localStorage.setItem('review-video',String(videoId));selected=null;page=0;render();await loadSegments()});$('recordings').append(b)});
   $('profile-list').replaceChildren(); state.profiles.forEach(p=>{const row=document.createElement('div');row.className='row';const label=document.createElement('span');text(label,`${p.platform} / ${p.name} · ${p.samples} 条特征样本`);const view=document.createElement('button');text(view,'查看样本');view.onclick=()=>action(async()=>{sampleProfile=p;samplePage=0;await loadSamples()});const edit=document.createElement('button');text(edit,'编辑');edit.onclick=()=>{let c={};try{c=JSON.parse(p.config)}catch{};$('platform').value=p.platform;$('profile-name').value=p.name;$('ocr-strong').value=(c.ocr?.strong_keywords||[]).join(',');$('ocr-weak').value=(c.ocr?.weak_keywords||[]).join(',');$('audio-mode').value=c.audio_start_mode||''};row.append(label,' ',view,' ',edit);$('profile-list').append(row)});
   $('videos').replaceChildren(); $('manual-video').replaceChildren(); state.videos.forEach(v=>{const row=document.createElement('div');row.className='row';text(row,`${filename(v.path)} · ${v.status}${v.error?' · '+v.error:''}`);$('videos').append(row);option($('manual-video'),v.id,filename(v.path))});$('manual-video').value=String(videoId || '');
-  $('watch-dir').value=state.settings.watch_dir;$('mode').value=state.settings.mode;$('schedule').value=state.settings.schedule;
+  $('watch-dir').value=state.settings.watch_dir;$('mode').value=state.settings.mode;$('schedule').value=state.settings.schedule;$('scan-subdirectories').checked=state.settings.scan_subdirectories;
   $('temp-dir').value=state.settings.temp_dir;$('ffmpeg').value=state.settings.ffmpeg;$('webdav-url').value=state.settings.webdav_url;$('webdav-user').value=state.settings.webdav_user;$('emby-url').value=state.settings.emby_url;$('emby-db').value=state.settings.emby_db;
   $('webdav-password').placeholder=state.secret_status.webdav_password?'已配置；留空保留':'尚未配置';$('emby-token').placeholder=state.secret_status.emby_token?'已配置；留空保留':'尚未配置';
 }
 async function refresh(restore=false){state=await api('/api/state');render();await loadSegments(restore)}
+const bulkButton=document.createElement('button'),undoButton=document.createElement('button');
+bulkButton.type=undoButton.type='button';bulkButton.textContent='当前录播全部待复核标为误报';undoButton.textContent='撤销上次批量误报';
+$('recordings').before(bulkButton,undoButton);
+bulkButton.onclick=()=>action(async()=>{const video=state.videos.find(v=>v.id===videoId);if(!video?.pending_count)return;if(!confirm(`确定将当前录播的 ${video.pending_count} 条待复核全部标为误报？跨所有分页，不会提取误报特征。`))return;bulkButton.disabled=true;try{const result=await api('/api/review-batch',{video_id:video.id,count:video.pending_count});localStorage.setItem('review-batch-'+video.id,result.batch);selected=null;await refresh();notify(`已批量标记 ${result.count} 条，可撤销`)}finally{bulkButton.disabled=!(state.videos.find(v=>v.id===videoId)?.pending_count)}});
+undoButton.onclick=()=>action(async()=>{const id=videoId,batch=localStorage.getItem('review-batch-'+id);if(!batch)return;if(!confirm('撤销当前录播上次批量误报？之后单独修改过的标注会保留。'))return;undoButton.disabled=true;try{const result=await api('/api/review-batch-undo',{video_id:id,batch});localStorage.removeItem('review-batch-'+id);selected=null;await refresh();notify(`已撤销 ${result.count} 条批量标记`)}finally{undoButton.disabled=!localStorage.getItem('review-batch-'+videoId)}});
 async function loadSamples(){
   const profile=sampleProfile,token=++sampleRequest;if(!profile)return;
   const result=await api(`/api/profile-samples?profile_id=${profile.id}&page=${samplePage}`);if(token!==sampleRequest)return;
@@ -114,7 +137,7 @@ function showSample(sample){
 $('refresh-state').onclick=()=>action(refresh);
 document.querySelectorAll('[data-filter]').forEach(b=>{b.classList.toggle('active',b.dataset.filter===filter);b.onclick=()=>action(async()=>{filter=b.dataset.filter;localStorage.setItem('review-filter',filter);page=0;selected=null;document.querySelectorAll('[data-filter]').forEach(x=>x.classList.toggle('active',x===b));await loadSegments()})});
 $('prev-page').onclick=()=>action(async()=>{page--;selected=null;await loadSegments()});$('next-page').onclick=()=>action(async()=>{page++;selected=null;await loadSegments()});
-document.querySelectorAll('.mark').forEach(b=>b.onclick=()=>action(async()=>{if(!selected)throw Error('请先选择片段');const start=parseTime($('start').value),end=parseTime($('end').value);if(start>=end)throw Error('结束时间必须晚于开始时间');const index=state.segments.findIndex(s=>s.id===selected.id), next=state.segments[index+1];document.querySelectorAll('.mark').forEach(x=>x.disabled=true);try{await api('/api/segment',{id:selected.id,start,end,label:$('label').value,note:$('note').value,review:b.dataset.value});selected=next || null;if(!next && (page+1)*100<segmentTotal && filter!=='pending')page++;await refresh()}finally{document.querySelectorAll('.mark').forEach(x=>x.disabled=false)}}));
+document.querySelectorAll('.mark').forEach(b=>b.onclick=()=>action(async()=>{if(!selected)throw Error('请先选择片段');const start=$('start').value===formatTime(selected.start)?selected.start:parseTime($('start').value),end=$('end').value===formatTime(selected.end)?selected.end:parseTime($('end').value);if(start>=end)throw Error('结束时间必须晚于开始时间');const index=state.segments.findIndex(s=>s.id===selected.id), next=state.segments[index+1];document.querySelectorAll('.mark').forEach(x=>x.disabled=true);try{await api('/api/segment',{id:selected.id,start,end,label:$('label').value,note:$('note').value,review:b.dataset.value});selected=next || null;if(!next && (page+1)*100<segmentTotal && filter!=='pending')page++;await refresh()}finally{document.querySelectorAll('.mark').forEach(x=>x.disabled=false)}}));
 $('manual-add').onclick=()=>action(async()=>{const start=parseTime($('manual-start').value),end=parseTime($('manual-end').value);if(start>=end)throw Error('结束时间必须晚于开始时间');await api('/api/segment',{video_id:$('manual-video').value,start,end,label:$('manual-label').value,note:$('manual-note').value,review:'missed'});notify('已添加标记，正在提取特征');await refresh()});
 document.querySelectorAll('[data-seek]').forEach(b=>b.onclick=()=>{const audio=$('audio');if(selected && Number.isFinite(audio.duration))audio.currentTime=Math.max(0,Math.min(audio.duration,audio.currentTime+Number(b.dataset.seek)))});
 document.querySelectorAll('[data-set-time]').forEach(b=>b.onclick=()=>action(async()=>{if(!selected || !Number.isFinite($('audio').duration))throw Error('请先加载试听音频');$(b.dataset.setTime).value=formatTime(Math.max(0,selected.start-5)+$('audio').currentTime)}));
@@ -122,9 +145,10 @@ function loopRange(){if(!selected || !Number.isFinite($('audio').duration))throw
 $('loop').onchange=()=>{if($('loop').checked)try{loopRange()}catch(e){$('loop').checked=false;notify(e.message)}};
 $('audio').addEventListener('timeupdate',()=>{if(!selected || !$('loop').checked)return;try{const {start,end}=loopRange(),a=$('audio');if(a.currentTime>=end || a.currentTime<start)a.currentTime=start}catch(e){$('loop').checked=false;notify(e.message)}});
 document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.repeat||$('evidence-dialog').open||!$('review').classList.contains('active')||e.target.closest('input,textarea,select,audio'))return;if(e.code==='Space'){if(e.target.closest('button,summary'))return;e.preventDefault();const a=$('audio');if(selected){if(a.paused)a.play().catch(()=>{});else a.pause()}}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();document.querySelector(`[data-seek="${e.key==='ArrowLeft'?'-5':'5'}"]`).click()}else if(['1','2','3'].includes(e.key)){e.preventDefault();document.querySelectorAll('.mark')[Number(e.key)-1].click()}});
-$('settings-save').onclick=()=>action(async()=>{await api('/api/settings',{watch_dir:$('watch-dir').value,mode:$('mode').value,schedule:$('schedule').value,temp_dir:$('temp-dir').value,ffmpeg:$('ffmpeg').value,webdav_url:$('webdav-url').value,webdav_user:$('webdav-user').value,webdav_password:$('webdav-password').value,emby_url:$('emby-url').value,emby_db:$('emby-db').value,emby_token:$('emby-token').value});$('webdav-password').value='';$('emby-token').value='';notify('设置已保存');await refresh()});
+$('settings-save').onclick=()=>action(async()=>{await api('/api/settings',{watch_dir:$('watch-dir').value,mode:$('mode').value,schedule:$('schedule').value,scan_subdirectories:$('scan-subdirectories').checked,temp_dir:$('temp-dir').value,ffmpeg:$('ffmpeg').value,webdav_url:$('webdav-url').value,webdav_user:$('webdav-user').value,webdav_password:$('webdav-password').value,emby_url:$('emby-url').value,emby_db:$('emby-db').value,emby_token:$('emby-token').value});$('webdav-password').value='';$('emby-token').value='';notify('设置已保存');await refresh()});
 $('profile-save').onclick=()=>action(async()=>{const split=x=>x.split(',').map(s=>s.trim()).filter(Boolean);await api('/api/profile',{platform:$('platform').value,name:$('profile-name').value,config:{audio_start_mode:$('audio-mode').value||null,ocr:{strong_keywords:split($('ocr-strong').value),weak_keywords:split($('ocr-weak').value)}}});notify('配置已保存');await refresh()});
-$('refresh-files').onclick=()=>action(async()=>{$('files').replaceChildren();(await api('/api/files')).forEach(f=>option($('files'),f,f))});
+let filesRequest=0;
+$('refresh-files').onclick=()=>action(async()=>{const token=++filesRequest, files=await api('/api/files');if(token!==filesRequest)return;$('files').replaceChildren();files.forEach(f=>option($('files'),f,f))});
 $('scan').onclick=()=>action(async()=>{if(!$('files').value)throw Error('请先选择文件');await api('/api/scan',{file:$('files').value});notify('任务已加入队列');await refresh()});
 $('webdav').onclick=()=>action(async()=>{if(!confirm('将包含本地标注与主播配置的备份上传至已配置的 WebDAV？'))return;const result=await api('/api/webdav',{});notify('上传完成：'+result.name)});
 $('restore').onchange=()=>action(async()=>{const file=$('restore').files[0];if(!file||!confirm('恢复会覆盖当前数据，继续吗？'))return;await api('/api/restore',file,true);notify('恢复完成；恢复前数据已在服务器保留');await refresh()});
