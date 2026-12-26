@@ -28,7 +28,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory={str(root).replace('%', '%%')}
-EnvironmentFile={systemd_quote(root / '.env')}
+EnvironmentFile={str(root / '.env').replace('%', '%%')}
 ExecStart={systemd_quote(uv)} run --no-sync python -m src.asmr_web
 Restart=on-failure
 RestartSec=5
