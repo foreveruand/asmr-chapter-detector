@@ -14,6 +14,7 @@ def test_install_creates_user_unit_without_starting_or_overwriting(tmp_path):
         install_service.main()
         unit = tmp_path / "systemd/user/asmr-web.service"
         content = unit.read_text()
+        assert f'WorkingDirectory={Path(install_service.__file__).resolve().parent}' in content
         assert 'ExecStart="/usr/bin/uv" run --no-sync python -m src.asmr_web' in content
         assert f'EnvironmentFile="{Path(install_service.__file__).resolve().parent}/.env"' in content
         assert [call.args[0][2] for call in run.call_args_list] == ["daemon-reload", "enable"]

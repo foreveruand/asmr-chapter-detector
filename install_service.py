@@ -12,6 +12,8 @@ def systemd_quote(value):
 
 def main():
     root = Path(__file__).resolve().parent
+    if any(char in str(root) for char in "\r\n"):
+        raise SystemExit("项目路径不能包含换行符")
     uv = shutil.which("uv")
     systemctl = shutil.which("systemctl")
     if not uv or not systemctl:
@@ -25,7 +27,7 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory={systemd_quote(root)}
+WorkingDirectory={str(root).replace('%', '%%')}
 EnvironmentFile={systemd_quote(root / '.env')}
 ExecStart={systemd_quote(uv)} run --no-sync python -m src.asmr_web
 Restart=on-failure
