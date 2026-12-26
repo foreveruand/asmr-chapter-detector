@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""Small authenticated local-network review service; no automatic Emby writes."""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import io
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = Path(os.getenv("ASMR_WEB_DATA") or ROOT / "web-data").resolve()
+DB = DATA / "review.db"
+MAX_BODY = 20 * 1024 * 1024
+FEATURE_WINDOW_SECONDS = 2.0
+MAX_FEATURE_WINDOWS = 60
+MAX_REFERENCE_WINDOWS = 5
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".flac", ".mka", ".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".webm", ".mov"}
+LOCK = threading.RLock()
+EVIDENCE_LOCK = threading.Lock()
+WORK = queue.Queue()
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,name TEXT NOT NULL,config TEXT NOT NULL DEFAULT '{}', UNIQUE(platform,name));
+CREATE TABLE IF NOT EXISTS videos(id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,profile_id INTEGER,status TEXT NOT NULL DEFAULT 'queued',size INTEGER NOT NULL,mtime REAL NOT NULL,error TEXT,updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS segments(id INTEGER PRIMARY KEY,video_id INTEGER NOT NULL,start REAL NOT NULL,end REAL NOT NULL,kind TEXT NOT NULL,review TEXT NOT NULL DEFAULT 'pending',label TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT 'detector',features TEXT,suggestion TEXT NOT NULL DEFAULT '',feature_revision INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(video_id) REFERENCES videos(id));
+CREATE TABLE IF NOT EXISTS boundary_samples(segment_id INTEGER PRIMARY KEY, vector TEXT NOT NULL, FOREIGN KEY(segment_id) REFERENCES segments(id) ON DELETE CASCADE);
+"""
+
+
+def connect():
+    db = sqlite3.connect(DB, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
+
+
+def migrate_schema(db):
+    db.executescript(SCHEMA)
+    if "feature_revision" not in {row[1] for row in db.execute("PRAGMA table_info(segments)")}:
+        db.execute("ALTER TABLE segments ADD COLUMN feature_revision INTEGER NOT NULL DEFAULT 0")
+
+
+def init():
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with connect() as db:
+        migrate_schema(db)
+        db.execute("UPDATE videos SET status='failed',error='服务中断，请重新提交' WHERE status IN ('queued','running')")
+
+
+def config_file():
+    return DATA / "settings.json"
+
+
+def secret_file():
+    return DATA / "secrets.json"
+
+
+def private_json(path, data):
+    fd, name = tempfile.mkstemp(dir=DATA, prefix=".config-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(data, output, ensure_ascii=False, indent=2)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def read_json(path):
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError("配置文件格式无效")
+    return data
+
+
+def validate_url(value, schemes):
+    if value:
+        url = urllib.parse.urlsplit(value)
+        if url.scheme not in schemes or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError("地址无效或含凭据")
+
+
+def settings(db):
+    legacy = {r["key"]: r["value"] for r in db.execute("SELECT key,value FROM settings")}
+    data = read_json(config_file())
+    return {"watch_dir": data.get("watch_dir", legacy.get("watch_dir", os.getenv("ASMR_WATCH_DIR", ""))),
+            "mode": data.get("mode", legacy.get("mode", "manual")),
+            "schedule": data.get("schedule", legacy.get("schedule", "03:00")),
+            "temp_dir": data.get("temp_dir", os.getenv("ASMR_TEMP_DIR", "")),
+            "ffmpeg": data.get("ffmpeg", os.getenv("ASMR_FFMPEG", "")),
+            "webdav_url": data.get("webdav_url", os.getenv("ASMR_WEBDAV_URL", "")),
+            "webdav_user": data.get("webdav_user", os.getenv("ASMR_WEBDAV_USER", "")),
+            "emby_url": data.get("emby_url", os.getenv("EMBY_URL", "")),
+            "emby_db": data.get("emby_db", os.getenv("EMBY_DB", ""))}
+
+
+def media_files(root):
+    """List up to 2000 accessible files, without traversing symlinked directories."""
+    root = Path(root).resolve(strict=True)
+    result = []
+    visited = 0
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and not (Path(directory) / d).is_symlink())
+        visited += 1
+        if visited > 500:
+            break
+        for name in sorted(files):
+            path = Path(directory) / name
+            if path.suffix.lower() in VIDEO_EXTENSIONS and path.is_file() and path.resolve().is_relative_to(root):
+                result.append(str(path.relative_to(root)))
+                if len(result) >= 2000:
+                    return result
+    return result
+
+
+def safe_video(db, video_id):
+    row = db.execute("SELECT * FROM videos WHERE id=?", (video_id,)).fetchone()
+    if row is None:
+        raise ValueError("录播不存在")
+    root = settings(db)["watch_dir"]
+    if not root:
+        raise ValueError("请先配置录播目录")
+    path = Path(row["path"]).resolve(strict=True)
+    if not path.is_relative_to(Path(root).resolve(strict=True)) or path.suffix.lower() not in VIDEO_EXTENSIONS or not path.is_file():
+        raise ValueError("文件不在允许的录播目录")
+    return row, path
+
+
+def enqueue(path, force=False):
+    path = Path(path).resolve(strict=True)
+    with LOCK, connect() as db:
+        root = settings(db)["watch_dir"]
+        if not root or not path.is_relative_to(Path(root).resolve(strict=True)) or path.suffix.lower() not in VIDEO_EXTENSIONS or not path.is_file():
+            raise ValueError("文件不在允许的录播目录")
+        stat = path.stat()
+        if time.time() - stat.st_mtime < 120:
+            raise ValueError("文件最近仍有写入，暂不分析")
+        temp_dir = Path(settings(db)["temp_dir"] or str(path.parent / "temp"))
+        if temp_dir.is_dir() and any(path.stem in item.name and item.name.endswith('.parts') for item in temp_dir.iterdir()):
+            raise ValueError("文件仍在录制或合并")
+        current = db.execute("SELECT * FROM videos WHERE path=?", (str(path),)).fetchone()
+        if current and current["status"] in ("running", "queued"):
+            return current["id"]
+        if current and not force and current["status"] in ("done", "failed") and current["size"] == stat.st_size and current["mtime"] == stat.st_mtime:
+            return current["id"]
+        match = re.match(r"^\[[^\]]+\]\[([^\]]+)\]\[([^\]]+)\]", path.name)
+        profile_id = None
+        if match:
+            db.execute("INSERT OR IGNORE INTO profiles(platform,name) VALUES (?,?)", (match[1], match[2]))
+            profile_id = db.execute("SELECT id FROM profiles WHERE platform=? AND name=?", (match[1], match[2])).fetchone()[0]
+        db.execute("INSERT INTO videos(path,profile_id,status,size,mtime,updated) VALUES(?,?,'queued',?,?,?) ON CONFLICT(path) DO UPDATE SET status='queued',profile_id=excluded.profile_id,size=excluded.size,mtime=excluded.mtime,error=NULL,updated=excluded.updated", (str(path), profile_id, stat.st_size, stat.st_mtime, time.time()))
+        video_id = db.execute("SELECT id FROM videos WHERE path=?", (str(path),)).fetchone()[0]
+    WORK.put(("scan", video_id))
+    return video_id
+
+
+def ffmpeg():
+    with LOCK, connect() as db:
+        value = settings(db)["ffmpeg"]
+    if value:
+        return value
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def segment_evidence(path, second):
+    """Calculate per-second acoustic features and before/after medians on demand."""
+    import numpy as np
+    from src.asmr_audio import FEATURE_NAMES, _seconds, features_for_second
+    if second < 60:
+        raise ValueError("候选前不足 60 秒")
+    if not EVIDENCE_LOCK.acquire(blocking=False):
+        raise ValueError("另一个特征分析正在进行")
+    try:
+        cmd = [ffmpeg(), "-nostdin", "-v", "error", "-threads", "1", "-ss", str(second - 60), "-i", str(path), "-t", "120", "-map", "0:a:0", "-ac", "2", "-ar", "16000", "-f", "s16le", "-"]
+        raw = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120).stdout
+        features = np.asarray([features_for_second(pcm) for pcm in _seconds(io.BytesIO(raw))])
+        if len(features) < 120:
+            raise ValueError("候选后不足 60 秒")
+        before = np.median(features[:60], axis=0)
+        after = np.median(features[60:120], axis=0)
+        result = {name: {"before": round(float(a), 3), "after": round(float(b), 3), "delta": round(float(b-a), 3)}
+                  for name, a, b in zip(FEATURE_NAMES, before, after)}
+        result["timeline"] = [{"offset": index - 60, "features": [round(float(value), 3) for value in row]}
+                              for index, row in enumerate(features[:120])]
+        return result
+    finally:
+        EVIDENCE_LOCK.release()
+
+
+def worker():
+    while True:
+        kind, item_id = WORK.get()
+        try:
+            if kind == "scan":
+                scan_job(item_id)
+            else:
+                feature_job(*item_id)
+        except Exception:
+            logging.exception("后台任务失败")
+            if kind == "scan":
+                with LOCK, connect() as db:
+                    db.execute("UPDATE videos SET status='failed',error=?,updated=? WHERE id=?", ("分析失败，请查看服务日志", time.time(), item_id))
+        finally:
+            WORK.task_done()
+
+
+def scan_job(video_id):
+    import numpy as np
+    from src.asmr_boundary import rank_candidates
+    from src.asmr_report import scan, stereo_candidates
+    with LOCK, connect() as db:
+        video, path = safe_video(db, video_id)
+        reference = db.execute("SELECT s.features,s.label,s.review FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND s.features IS NOT NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"],)).fetchall() if video["profile_id"] else []
+        boundary_refs = db.execute("SELECT b.vector FROM boundary_samples b JOIN segments s ON s.id=b.segment_id JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.review IN ('correct','missed') ORDER BY s.id DESC LIMIT 100", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
+        db.execute("UPDATE videos SET status='running',updated=? WHERE id=?", (time.time(), video_id))
+    features, impacts = scan(str(path), ffmpeg())
+    stereo = stereo_candidates(features)
+    boundary = rank_candidates(features, [json.loads(r["vector"]) for r in boundary_refs]) if boundary_refs else []
+    with LOCK, connect() as db:
+        # Re-analysis must not erase reviewed annotations.
+        db.execute("DELETE FROM segments WHERE video_id=? AND source='detector' AND review='pending'", (video_id,))
+        existing = db.execute("SELECT start,end,kind FROM segments WHERE video_id=? AND source='detector'", (video_id,)).fetchall()
+        scale = np.array([10, 5, 10, .4, 1000, .2, .2, .5])
+        reference_vectors = []
+        reference_owners = []
+        for row in reference:
+            stored = json.loads(row["features"])
+            if isinstance(stored, list):
+                vectors = [stored]  # Version 1: one vector per annotation.
+            elif isinstance(stored, dict) and stored.get("version") == 2:
+                windows = stored.get("windows", [])
+                indices = np.linspace(0, len(windows) - 1, min(len(windows), MAX_REFERENCE_WINDOWS), dtype=int) if windows else []
+                vectors = [windows[i]["features"] for i in indices]
+            else:
+                continue
+            for vector in vectors:
+                if len(vector) == 8 and all(isinstance(x, (float, int)) and math.isfinite(x) for x in vector):
+                    reference_vectors.append(vector)
+                    reference_owners.append(row)
+        library = np.asarray(reference_vectors) if reference_vectors else None
+        rows = []
+        for start, end, kind in ([(a, b, "impact") for a, b in impacts] + [(i["seconds"], i["seconds"] + 1, "transition") for i in stereo]):
+            if any(row["kind"] == kind and row["start"] <= end and start <= row["end"] for row in existing):
+                continue
+            suggestion = ""
+            if library is not None:
+                dist = np.sqrt(np.sum(((library - features[min(int(start), len(features)-1)]) / scale) ** 2, axis=1))
+                best = int(np.argmin(dist))
+                suggestion = json.dumps({"nearest_label": reference_owners[best]["label"], "nearest_review": reference_owners[best]["review"], "distance": round(float(dist[best]), 3)}, ensure_ascii=False)
+            rows.append((video_id, start, end, kind, suggestion))
+        for item in boundary:
+            start = item["seconds"]
+            if any(row["kind"] == "start_boundary" and row["start"] <= start + 1 and start <= row["end"] for row in existing):
+                continue
+            suggestion = json.dumps({"nearest_label": "ASMR正式开始", "nearest_review": "人工确认样本", "distance": item["distance"], "example_count": item["example_count"]}, ensure_ascii=False)
+            rows.append((video_id, start, start + 1, "start_boundary", suggestion))
+        db.executemany("INSERT INTO segments(video_id,start,end,kind,suggestion) VALUES(?,?,?,?,?)", rows)
+        db.execute("UPDATE videos SET status='done',error=NULL,updated=? WHERE id=?", (time.time(), video_id))
+
+
+def feature_job(segment_id, revision=None):
+    import numpy as np
+    from src.asmr_audio import _seconds, features_for_second
+    from src.asmr_boundary import signature
+    with LOCK, connect() as db:
+        segment = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
+        if not segment or segment["review"] not in ("correct", "false_positive", "missed") or (revision is not None and revision != segment["feature_revision"]):
+            return
+        revision = segment["feature_revision"]
+        _, path = safe_video(db, segment["video_id"])
+        start, end, review, label = segment["start"], segment["end"], segment["review"], segment["label"]
+    duration = end - start
+    width = min(FEATURE_WINDOW_SECONDS, duration)
+    count = min(MAX_FEATURE_WINDOWS, max(1, math.ceil(duration / FEATURE_WINDOW_SECONDS)))
+    offsets = np.linspace(0, duration - width, count)
+    windows = []
+    for offset in offsets:
+        cmd = [ffmpeg(), "-nostdin", "-v", "error", "-threads", "1", "-ss", str(start + offset), "-i", str(path), "-t", str(width), "-map", "0:a:0", "-ac", "2", "-ar", "16000", "-f", "s16le", "-"]
+        raw = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60).stdout
+        pcm = np.frombuffer(raw, dtype="<i2")
+        if len(pcm) < 2:
+            raise ValueError("标注范围内没有音频")
+        pcm = pcm[:len(pcm) - len(pcm) % 2].reshape(-1, 2)
+        vectors = []
+        for i in range(0, len(pcm), 16000):
+            frame = pcm[i:i + 16000]
+            if len(frame) < 16000:
+                frame = np.pad(frame, ((0, 16000 - len(frame)), (0, 0)))
+            vectors.append(features_for_second(frame))
+        windows.append({"offset": round(float(offset), 3), "duration": round(width, 3),
+                        "features": np.mean(vectors, axis=0).tolist()})
+    vector = json.dumps({"version": 2, "segment_seconds": duration, "window_seconds": FEATURE_WINDOW_SECONDS,
+                         "windows": windows}, allow_nan=False)
+    boundary_vector = None
+    if label == "ASMR正式开始" and review in ("correct", "missed") and start >= 60:
+        cmd = [ffmpeg(), "-nostdin", "-v", "error", "-threads", "1", "-ss", str(start - 60), "-i", str(path), "-t", "120", "-map", "0:a:0", "-ac", "2", "-ar", "16000", "-f", "s16le", "-"]
+        raw = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120).stdout
+        import io
+        context = np.asarray([features_for_second(pcm) for pcm in _seconds(io.BytesIO(raw))])
+        if len(context) >= 120:
+            result = signature(context, 60)
+            if result is not None:
+                boundary_vector = json.dumps(result.tolist(), allow_nan=False)
+    with LOCK, connect() as db:
+        updated = db.execute("UPDATE segments SET features=? WHERE id=? AND start=? AND end=? AND review=? AND label=? AND feature_revision=?", (vector, segment_id, start, end, review, label, revision))
+        if updated.rowcount and boundary_vector is not None:
+            db.execute("INSERT INTO boundary_samples(segment_id,vector) VALUES(?,?) ON CONFLICT(segment_id) DO UPDATE SET vector=excluded.vector", (segment_id, boundary_vector))
+
+
+def scheduler():
+    last_day = ""
+    while True:
+        try:
+            with LOCK, connect() as db:
+                conf = settings(db)
+            now = dt.datetime.now()
+            run = conf["mode"] == "realtime" or (conf["mode"] == "scheduled" and now.strftime("%H:%M") == conf["schedule"] and now.strftime("%Y-%m-%d") != last_day)
+            if run and conf["watch_dir"]:
+                if conf["mode"] == "scheduled":
+                    last_day = now.strftime("%Y-%m-%d")
+                for relative in media_files(conf["watch_dir"]):
+                    try:
+                        enqueue(Path(conf["watch_dir"]) / relative)
+                    except (OSError, ValueError):
+                        continue
+        except Exception:
+            logging.exception("监测扫描失败")
+        time.sleep(60)
+
+
+def backup_bytes():
+    with LOCK, tempfile.TemporaryDirectory(dir=DATA) as temp:
+        snapshot = Path(temp) / "review.db"
+        with connect() as source, sqlite3.connect(snapshot) as dest:
+            source.backup(dest)
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(snapshot, "review.db")
+            with connect() as db:
+                config = settings(db)
+                validate_url(config["webdav_url"], ("https",))
+                validate_url(config["emby_url"], ("http", "https"))
+                archive.writestr("settings.json", json.dumps(config, ensure_ascii=False))
+            archive.writestr("manifest.json", json.dumps({"format": 2, "note": "Contains private local metadata and annotations; no credentials or audio."}))
+        return output.getvalue()
+
+
+def restore(blob):
+    with LOCK:
+        with connect() as db:
+            if db.execute("SELECT 1 FROM videos WHERE status IN ('queued','running') LIMIT 1").fetchone():
+                raise ValueError("请等待检测任务结束再恢复")
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            names = set(archive.namelist())
+            valid_names = ({"review.db", "manifest.json"}, {"review.db", "manifest.json", "settings.json"})
+            if names not in valid_names or len(archive.infolist()) != len(names) or archive.getinfo("review.db").file_size > MAX_BODY or archive.getinfo("manifest.json").file_size > 4096 or ("settings.json" in names and archive.getinfo("settings.json").file_size > 65536):
+                raise ValueError("备份格式或大小无效")
+            version = json.loads(archive.read("manifest.json"))["format"]
+            if version not in (1, 2) or (version == 2 and "settings.json" not in names):
+                raise ValueError("备份版本不支持")
+            restored_config = json.loads(archive.read("settings.json")) if version == 2 else None
+            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in restored_config.items())):
+                raise ValueError("备份配置无效")
+            if restored_config is not None:
+                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db"}
+                if set(restored_config) - allowed:
+                    raise ValueError("备份配置包含未知项目")
+                validate_url(restored_config.get("webdav_url", ""), ("https",))
+                validate_url(restored_config.get("emby_url", ""), ("http", "https"))
+            with tempfile.NamedTemporaryFile(dir=DATA, delete=False) as tmp:
+                tmp.write(archive.read("review.db"))
+                tempname = tmp.name
+        try:
+            with sqlite3.connect(f"file:{tempname}?mode=ro", uri=True) as candidate:
+                if candidate.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("备份数据库损坏")
+                for table in ("settings", "profiles", "videos", "segments"):
+                    candidate.execute(f"SELECT * FROM {table} LIMIT 0")
+            with connect() as current, sqlite3.connect(DATA / "before-restore.db") as previous:
+                current.backup(previous)
+            with connect() as current:
+                previous_config = settings(current)
+            with sqlite3.connect(tempname) as source, connect() as dest:
+                source.backup(dest)
+                migrate_schema(dest)
+                if restored_config is None:
+                    legacy = {r["key"]: r["value"] for r in dest.execute("SELECT key,value FROM settings")}
+                    restored_config = {**previous_config, **legacy}
+            private_json(DATA / "before-restore-settings.json", previous_config)
+            # A restored schedule must not start processing unexpectedly.
+            restored_config["mode"] = "manual"
+            private_json(config_file(), restored_config)
+        finally:
+            os.unlink(tempname)
+
+
+def upload_webdav(blob):
+    with LOCK, connect() as db:
+        config = settings(db)
+        secrets = read_json(secret_file())
+    url = config["webdav_url"]
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("请配置不含凭据的 HTTPS WebDAV 目录地址")
+    username, password = config["webdav_user"], secrets.get("webdav_password", os.getenv("ASMR_WEBDAV_PASSWORD", ""))
+    name = "asmr-backup-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".zip"
+    request = urllib.request.Request(url.rstrip("/") + "/" + name, data=blob, method="PUT", headers={"Content-Type": "application/zip", "If-None-Match": "*"})
+    if username or password:
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        request.add_header("Authorization", "Basic " + token)
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(request, timeout=60) as response:
+        if response.status not in (200, 201, 204):
+            raise ValueError("WebDAV 上传失败")
+    return name
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ASMRReview"
+
+    def log_message(self, fmt, *args):
+        logging.info("HTTP %s", args[1] if len(args) > 1 else "request")
+
+    def authorized(self):
+        auth = self.headers.get("Authorization", "")
+        try:
+            kind, encoded = auth.split(" ", 1)
+            username, password = base64.b64decode(encoded, validate=True).decode().split(":", 1)
+            return kind.lower() == "basic" and hmac.compare_digest(username, "admin") and hmac.compare_digest(password, self.server.password)
+        except (ValueError, UnicodeError):
+            return False
+
+    def send_data(self, code, data, content_type="application/json; charset=utf-8", extra=None):
+        if not isinstance(data, bytes):
+            data = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        if extra:
+            for key, value in extra.items():
+                self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def check_auth(self):
+        if self.authorized():
+            return True
+        self.send_data(401, {"error": "需要认证"}, extra={"WWW-Authenticate": 'Basic realm="ASMR Review", charset="UTF-8"'})
+        return False
+
+    def read_body(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        if size < 0 or size > MAX_BODY:
+            raise ValueError("请求过大")
+        return self.rfile.read(size)
+
+    def do_GET(self):
+        if not self.check_auth():
+            return
+        try:
+            url = urllib.parse.urlsplit(self.path)
+            if url.path in ("/", "/app.js", "/style.css"):
+                path = ROOT / "web" / ("index.html" if url.path == "/" else url.path[1:])
+                mime = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}[path.suffix]
+                self.send_data(200, path.read_bytes(), mime)
+                return
+            if url.path == "/api/backup":
+                self.send_data(200, backup_bytes(), "application/zip", {"Content-Disposition": 'attachment; filename="asmr-backup.zip"'})
+                return
+            query = urllib.parse.parse_qs(url.query)
+            with LOCK, connect() as db:
+                if url.path == "/api/state":
+                    secrets = read_json(secret_file())
+                    result = {"settings": settings(db), "secret_status": {"webdav_password": bool(secrets.get("webdav_password") or os.getenv("ASMR_WEBDAV_PASSWORD")), "emby_token": bool(secrets.get("emby_token") or os.getenv("EMBY_TOKEN"))}, "profiles": [dict(r) for r in db.execute("SELECT p.*, (SELECT count(*) FROM videos v JOIN segments s ON s.video_id=v.id WHERE v.profile_id=p.id AND (s.features IS NOT NULL OR EXISTS (SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id))) samples FROM profiles p ORDER BY p.id")],
+                              "videos": [dict(r) for r in db.execute("SELECT v.id,v.path,v.status,v.error,v.updated,p.name profile,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review='pending') pending_count,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review!='pending') reviewed_count FROM videos v LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY v.updated DESC")],
+                              "segments": [dict(r) for r in db.execute("SELECT s.id,s.video_id,s.start,s.end,s.kind,s.review,s.label,s.note,s.source,s.suggestion,CASE WHEN s.features IS NULL THEN 0 ELSE 1 END has_features,v.path,p.name profile FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY CASE s.review WHEN 'pending' THEN 0 ELSE 1 END,CASE s.kind WHEN 'start_boundary' THEN 0 ELSE 1 END,s.id LIMIT 500")],
+                              "auto_emby": "未校准：自动写入暂停"}
+                    self.send_data(200, result)
+                    return
+                if url.path == "/api/segments":
+                    video_id = int(query["video_id"][0])
+                    page = max(0, int(query.get("page", ["0"])[0]))
+                    status = query.get("status", ["pending"])[0]
+                    if status not in ("pending", "reviewed", "all"):
+                        raise ValueError("复核状态无效")
+                    condition = {"pending": "AND s.review='pending'", "reviewed": "AND s.review!='pending'", "all": ""}[status]
+                    total = db.execute(f"SELECT count(*) FROM segments s WHERE s.video_id=? {condition}", (video_id,)).fetchone()[0]
+                    rows = db.execute(f"SELECT s.id,s.video_id,s.start,s.end,s.kind,s.review,s.label,s.note,s.source,s.suggestion,CASE WHEN s.features IS NULL THEN 0 ELSE 1 END has_features,v.path,p.name profile FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN profiles p ON p.id=v.profile_id WHERE s.video_id=? {condition} ORDER BY s.start,s.id LIMIT 100 OFFSET ?", (video_id, page * 100)).fetchall()
+                    self.send_data(200, {"segments": [dict(r) for r in rows], "total": total, "page": page})
+                    return
+                if url.path == "/api/profile-samples":
+                    profile_id = int(query["profile_id"][0])
+                    page = max(0, int(query.get("page", ["0"])[0]))
+                    if not db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone():
+                        raise ValueError("主播不存在")
+                    where = "v.profile_id=? AND (s.features IS NOT NULL OR b.vector IS NOT NULL)"
+                    total = db.execute(f"SELECT count(*) FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN boundary_samples b ON b.segment_id=s.id WHERE {where}", (profile_id,)).fetchone()[0]
+                    rows = db.execute(f"SELECT s.id,s.start,s.end,s.label,s.review,s.kind,s.features,s.feature_revision,v.path,b.vector boundary FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN boundary_samples b ON b.segment_id=s.id WHERE {where} ORDER BY s.id DESC LIMIT 25 OFFSET ?", (profile_id, page * 25)).fetchall()
+                    self.send_data(200, {"samples": [dict(r) for r in rows], "total": total, "page": page})
+                    return
+                if url.path == "/api/files":
+                    root = settings(db)["watch_dir"]
+                    files = [] if not root else media_files(root)
+                    self.send_data(200, files)
+                    return
+                if url.path in ("/api/audio", "/api/evidence"):
+                    segment = db.execute("SELECT * FROM segments WHERE id=?", (int(query["id"][0]),)).fetchone()
+                    if not segment:
+                        raise ValueError("片段不存在")
+                    _, path = safe_video(db, segment["video_id"])
+                    start = max(0, segment["start"] - 5)
+                    duration = min(30, max(11, segment["end"] - segment["start"] + 10))
+                else:
+                    self.send_data(404, {"error": "不存在"})
+                    return
+            if url.path == "/api/evidence":
+                self.send_data(200, segment_evidence(path, segment["start"]))
+                return
+            cmd = [ffmpeg(), "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path), "-t", str(duration), "-map", "0:a:0", "-ac", "2", "-ar", "16000", "-f", "wav", "-"]
+            output = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=60).stdout
+            self.send_data(200, output, "audio/wav")
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
+            logging.warning("GET failed: %s", type(exc).__name__)
+            self.send_data(400, {"error": "请求失败，请检查设置或服务日志"})
+
+    def do_POST(self):
+        if not self.check_auth():
+            return
+        if self.headers.get("X-ASMR-Request") != "1":
+            self.send_data(403, {"error": "请求被拒绝"})
+            return
+        try:
+            raw = self.read_body()
+            if self.path == "/api/restore":
+                restore(raw)
+                self.send_data(200, {"ok": True})
+                return
+            data = json.loads(raw or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("数据格式错误")
+            if self.path == "/api/webdav":
+                name = upload_webdav(backup_bytes())
+                self.send_data(200, {"ok": True, "name": name})
+                return
+            if self.path == "/api/scan":
+                with LOCK, connect() as db:
+                    root = settings(db)["watch_dir"]
+                relative = Path(data["file"])
+                if not root or relative.is_absolute() or '..' in relative.parts or not relative.parts:
+                    raise ValueError("文件无效")
+                video_id = enqueue(Path(root) / relative, force=True)
+                self.send_data(200, {"id": video_id})
+                return
+            feature_id = None
+            with LOCK, connect() as db:
+                if self.path == "/api/settings":
+                    mode, schedule = data.get("mode"), data.get("schedule", "03:00")
+                    root = data.get("watch_dir", "").strip()
+                    if mode not in ("manual", "realtime", "scheduled") or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", schedule):
+                        raise ValueError("监测模式或时间无效")
+                    if root and not Path(root).is_dir():
+                        raise ValueError("录播目录不存在")
+                    config = settings(db)
+                    config.update({"mode": mode, "schedule": schedule, "watch_dir": str(Path(root).resolve()) if root else ""})
+                    for key in ("temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db"):
+                        if key in data:
+                            if not isinstance(data[key], str) or len(data[key]) > 4096:
+                                raise ValueError("配置格式无效")
+                            config[key] = data[key].strip()
+                    for key, schemes in (("webdav_url", ("https",)), ("emby_url", ("http", "https"))):
+                        validate_url(config[key], schemes)
+                    secrets = read_json(secret_file())
+                    for key in ("webdav_password", "emby_token"):
+                        if key in data and data[key]:
+                            if not isinstance(data[key], str) or len(data[key]) > 4096:
+                                raise ValueError("凭据无效")
+                            secrets[key] = data[key]
+                    if secrets:
+                        private_json(secret_file(), secrets)
+                    private_json(config_file(), config)
+                elif self.path == "/api/profile":
+                    platform, name = data.get("platform", "").strip(), data.get("name", "").strip()
+                    config = data.get("config", {})
+                    if not platform or not name or len(platform) > 100 or len(name) > 100 or not isinstance(config, dict):
+                        raise ValueError("主播配置无效")
+                    db.execute("INSERT INTO profiles(platform,name,config) VALUES(?,?,?) ON CONFLICT(platform,name) DO UPDATE SET config=excluded.config", (platform, name, json.dumps(config, ensure_ascii=False)))
+                elif self.path == "/api/segment":
+                    start, end = float(data["start"]), float(data["end"])
+                    review, label, note = data["review"], data.get("label", "").strip(), data.get("note", "").strip()
+                    if not (0 <= start < end <= 864000) or review not in ("correct", "false_positive", "uncertain", "missed") or len(label) > 100 or len(note) > 2000:
+                        raise ValueError("标注无效")
+                    if data.get("id"):
+                        segment_id = int(data["id"])
+                        row = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
+                        if not row:
+                            raise ValueError("片段不存在")
+                        db.execute("UPDATE segments SET start=?,end=?,review=?,label=?,note=?,features=NULL,feature_revision=feature_revision+1 WHERE id=?", (start, end, review, label, note, segment_id))
+                        db.execute("DELETE FROM boundary_samples WHERE segment_id=?", (segment_id,))
+                    else:
+                        video_id = int(data["video_id"])
+                        safe_video(db, video_id)
+                        segment_id = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,note,source) VALUES(?,?,?,'manual',?,?,?,'manual')", (video_id, start, end, review, label, note)).lastrowid
+                    if review != "uncertain":
+                        feature_id = (segment_id, db.execute("SELECT feature_revision FROM segments WHERE id=?", (segment_id,)).fetchone()[0])
+                elif self.path == "/api/profile-sample-delete":
+                    segment_id, profile_id, revision = int(data["id"]), int(data["profile_id"]), int(data["revision"])
+                    row = db.execute("SELECT s.feature_revision,s.features,EXISTS(SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id) has_boundary FROM segments s JOIN videos v ON v.id=s.video_id WHERE s.id=? AND v.profile_id=?", (segment_id, profile_id)).fetchone()
+                    if not row or row["feature_revision"] != revision or (row["features"] is None and not row["has_boundary"]):
+                        raise ValueError("样本已变化或不存在，请刷新")
+                    db.execute("UPDATE segments SET features=NULL,feature_revision=feature_revision+1 WHERE id=?", (segment_id,))
+                    db.execute("DELETE FROM boundary_samples WHERE segment_id=?", (segment_id,))
+                else:
+                    self.send_data(404, {"error": "不存在"})
+                    return
+            if feature_id is not None:
+                WORK.put(("feature", feature_id))
+            self.send_data(200, {"ok": True})
+        except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, zipfile.BadZipFile, urllib.error.URLError) as exc:
+            logging.warning("POST failed: %s", type(exc).__name__)
+            self.send_data(400, {"error": "操作失败，请检查输入、配置或服务日志"})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bind", default=os.getenv("ASMR_WEB_BIND", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("ASMR_WEB_PORT", "8787")))
+    args = parser.parse_args()
+    password = os.getenv("ASMR_WEB_PASSWORD", "")
+    if len(password) < 16 or not password.isascii() or ":" in password:
+        parser.error("ASMR_WEB_PASSWORD 必须是至少 16 位 ASCII 字符，且不能包含冒号")
+    logging.basicConfig(level=logging.INFO)
+    init()
+    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    server.password = password
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=scheduler, daemon=True).start()
+    logging.info("复核服务已启动；当前算法未校准，自动写入 Emby 已停用")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

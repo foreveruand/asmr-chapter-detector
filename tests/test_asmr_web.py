@@ -1,0 +1,336 @@
+import base64
+import io
+import json
+import os
+import sqlite3
+import subprocess
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from unittest.mock import patch
+
+from src import asmr_web as web
+
+
+class WebTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.data = patch.object(web, "DATA", root / "data")
+        self.db = patch.object(web, "DB", root / "data" / "review.db")
+        self.data.start(); self.db.start()
+        self.addCleanup(self.data.stop); self.addCleanup(self.db.stop)
+        web.init()
+        self.root = root
+
+    def test_enqueue_creates_profile_and_rejects_outside(self):
+        folder = self.root / 'recordings'; folder.mkdir()
+        file = folder / '[2026][example][person]recording.flac'; file.write_bytes(b'fake')
+        os.utime(file, (time.time()-300, time.time()-300))
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+        with patch.object(web.WORK, 'put') as put:
+            video_id = web.enqueue(file)
+            self.assertEqual(web.enqueue(file), video_id)
+            put.assert_called_once()
+        with web.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM profiles').fetchone()[0], 1)
+        outside = self.root / 'outside.flac'; outside.write_bytes(b'fake')
+        with self.assertRaises(ValueError):
+            web.enqueue(outside)
+
+    def test_media_files_in_subdirectories_excludes_external_symlinks(self):
+        folder = self.root / 'recordings'; folder.mkdir()
+        nested = folder / 'sub'; nested.mkdir()
+        (nested / 'audio.flac').write_bytes(b'audio')
+        outside = self.root / 'outside.flac'; outside.write_bytes(b'audio')
+        (nested / 'link.flac').symlink_to(outside)
+        (folder / 'outside-dir').symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(web.media_files(folder), ['sub/audio.flac'])
+
+    def test_backup_restore_preserves_snapshot(self):
+        with web.connect() as db:
+            db.execute("INSERT INTO profiles(platform,name) VALUES('example','one')")
+        backup = web.backup_bytes()
+        with zipfile.ZipFile(io.BytesIO(backup)) as archive:
+            self.assertIn('settings.json', archive.namelist())
+            self.assertNotIn('secrets.json', archive.namelist())
+        with web.connect() as db:
+            db.execute("INSERT INTO profiles(platform,name) VALUES('example','two')")
+        web.restore(backup)
+        with web.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM profiles').fetchone()[0], 1)
+        self.assertTrue((web.DATA / 'before-restore.db').exists())
+        invalid = io.BytesIO()
+        with zipfile.ZipFile(invalid, 'w') as archive:
+            archive.writestr('../bad', 'data')
+        with self.assertRaises(ValueError):
+            web.restore(invalid.getvalue())
+
+    def test_real_audio_scan_and_incremental_feature(self):
+        import imageio_ffmpeg
+        executable = imageio_ffmpeg.get_ffmpeg_exe()
+        folder = self.root / 'recordings'; folder.mkdir()
+        audio = folder / '[2026][example][person]recording.flac'
+        subprocess.run([executable, '-v', 'error', '-f', 'lavfi', '-i',
+                        'sine=frequency=1000:duration=3', '-f', 'lavfi', '-i',
+                        'sine=frequency=3000:duration=3', '-filter_complex',
+                        '[0:a][1:a]concat=n=2:v=0:a=1', '-y', str(audio)], check=True)
+        os.utime(audio, (time.time()-300, time.time()-300))
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+        with patch.object(web.WORK, 'put'), patch.object(web, 'ffmpeg', return_value=executable):
+            video_id = web.enqueue(audio)
+            web.scan_job(video_id)
+            with web.connect() as db:
+                segment = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,source) VALUES(?,0,6,'manual','missed','tap','manual')", (video_id,)).lastrowid
+            web.feature_job(segment)
+        with web.connect() as db:
+            result = db.execute('SELECT features FROM segments WHERE id=?', (segment,)).fetchone()[0]
+            features = json.loads(result)
+            self.assertEqual(features['version'], 2)
+            self.assertEqual([w['offset'] for w in features['windows']], [0, 2, 4])
+            self.assertLess(features['windows'][0]['features'][4], 1500)
+            self.assertGreater(features['windows'][-1]['features'][4], 2500)
+            self.assertEqual(db.execute('SELECT status FROM videos WHERE id=?', (video_id,)).fetchone()[0], 'done')
+
+    def test_long_annotations_sample_across_full_range(self):
+        import numpy as np
+        from types import SimpleNamespace
+        folder = self.root / 'recordings'; folder.mkdir()
+        audio = folder / 'recording.flac'; audio.write_bytes(b'fake')
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+            video = db.execute("INSERT INTO videos(path,status,size,mtime,updated) VALUES(?,'done',1,1,1)", (str(audio),)).lastrowid
+            segment = db.execute("INSERT INTO segments(video_id,start,end,kind,review) VALUES(?,10,1210,'manual','missed')", (video,)).lastrowid
+        pcm = np.zeros((32000, 2), dtype='<i2').tobytes()
+        with patch.object(web, 'ffmpeg', return_value='ffmpeg'), patch.object(web.subprocess, 'run', return_value=SimpleNamespace(stdout=pcm)) as run:
+            web.feature_job(segment)
+        self.assertEqual(run.call_count, web.MAX_FEATURE_WINDOWS)
+        with web.connect() as db:
+            result = json.loads(db.execute('SELECT features FROM segments WHERE id=?', (segment,)).fetchone()[0])
+        self.assertEqual(result['windows'][0]['offset'], 0)
+        self.assertEqual(result['windows'][-1]['offset'], 1198)
+        self.assertEqual(len(result['windows']), web.MAX_FEATURE_WINDOWS)
+
+    def test_legacy_single_vector_reference_remains_usable(self):
+        import numpy as np
+        from src import asmr_report
+        folder = self.root / 'recordings'; folder.mkdir()
+        audio = folder / '[2026][example][person]recording.flac'; audio.write_bytes(b'fake')
+        os.utime(audio, (time.time()-300, time.time()-300))
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+        with patch.object(web.WORK, 'put'):
+            video = web.enqueue(audio)
+        values = [-20, 2, 1, .1, 1000, .1, .1, 0]
+        with web.connect() as db:
+            db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,features) VALUES(?,0,1,'manual','missed','test',?)", (video, json.dumps(values)))
+        with patch.object(asmr_report, 'scan', return_value=(np.tile(values, (3, 1)), [(1, 2)])), patch.object(asmr_report, 'stereo_candidates', return_value=[]), patch.object(web, 'ffmpeg', return_value='ffmpeg'):
+            web.scan_job(video)
+        with web.connect() as db:
+            suggestion = json.loads(db.execute("SELECT suggestion FROM segments WHERE kind='impact'").fetchone()[0])
+        self.assertEqual(suggestion['nearest_label'], 'test')
+        self.assertEqual(suggestion['distance'], 0)
+
+    def test_confirmed_boundary_extracts_context(self):
+        import imageio_ffmpeg
+        executable = imageio_ffmpeg.get_ffmpeg_exe()
+        folder = self.root / 'recordings'; folder.mkdir()
+        audio = folder / 'recording.flac'
+        subprocess.run([executable, '-v', 'error', '-f', 'lavfi', '-i',
+                        'sine=frequency=1000:duration=130', '-y', str(audio)], check=True)
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+            video = db.execute("INSERT INTO videos(path,status,size,mtime,updated) VALUES(?,'done',1,1,1)", (str(audio),)).lastrowid
+            segment = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label) VALUES(?,65,66,'manual','missed','ASMR正式开始')", (video,)).lastrowid
+        with patch.object(web, 'ffmpeg', return_value=executable):
+            web.feature_job(segment)
+            evidence = web.segment_evidence(audio, 65)
+        with web.connect() as db:
+            result = db.execute('SELECT vector FROM boundary_samples WHERE segment_id=?', (segment,)).fetchone()
+        self.assertIsNotNone(result)
+        self.assertEqual(len(json.loads(result[0])), 24)
+        self.assertAlmostEqual(evidence['level_db']['delta'], 0, places=1)
+        self.assertEqual(len(evidence['timeline']), 120)
+        self.assertEqual((evidence['timeline'][0]['offset'], evidence['timeline'][-1]['offset']), (-60, 59))
+        self.assertEqual(len(evidence['timeline'][0]['features']), 8)
+        self.assertAlmostEqual(evidence['timeline'][0]['features'][0], evidence['level_db']['before'], places=1)
+
+    def test_boundary_training_excludes_same_video(self):
+        import numpy as np
+        from src import asmr_report, asmr_boundary
+        folder = self.root / 'recordings'; folder.mkdir()
+        first = folder / '[2026-01][example][person]one.flac'
+        second = folder / '[2026-02][example][person]two.flac'
+        for path in (first, second):
+            path.write_bytes(b'fake')
+            os.utime(path, (time.time()-300, time.time()-300))
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+        with patch.object(web.WORK, 'put'):
+            one, two = web.enqueue(first), web.enqueue(second)
+        with web.connect() as db:
+            segment = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label) VALUES(?,70,71,'manual','missed','ASMR正式开始')", (one,)).lastrowid
+            db.execute('INSERT INTO boundary_samples VALUES(?,?)', (segment, json.dumps([1]*24)))
+        f = np.tile([-20, 2, 1, .1, 1000, .1, .1, 0], (200, 1))
+        with (patch.object(asmr_report, 'scan', return_value=(f, [])),
+              patch.object(asmr_report, 'stereo_candidates', return_value=[]),
+              patch.object(asmr_boundary, 'rank_candidates', return_value=[{'seconds':80,'distance':1,'example_count':1}]) as rank,
+              patch.object(web, 'ffmpeg', return_value='ffmpeg')):
+            web.scan_job(one)
+            rank.assert_not_called()
+            web.scan_job(two)
+            rank.assert_called_once()
+        with web.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM segments WHERE video_id=? AND kind='start_boundary'", (two,)).fetchone()[0], 1)
+
+    def test_http_auth_csrf_and_settings(self):
+        server = web.ThreadingHTTPServer(('127.0.0.1', 0), web.Handler)
+        server.password = 'example-password-long'
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        with self.assertRaises(urllib.error.HTTPError) as failure:
+            urllib.request.urlopen(base + '/api/state')
+        self.assertEqual(failure.exception.code, 401)
+        auth = 'Basic ' + base64.b64encode(b'admin:example-password-long').decode()
+        req = urllib.request.Request(base + '/api/settings', data=b'{}', headers={'Authorization':auth}, method='POST')
+        with self.assertRaises(urllib.error.HTTPError) as failure:
+            urllib.request.urlopen(req)
+        self.assertEqual(failure.exception.code, 403)
+        payload = json.dumps({'watch_dir': str(self.root), 'mode':'manual', 'schedule':'03:00'}).encode()
+        req = urllib.request.Request(base + '/api/settings', data=payload, headers={'Authorization':auth, 'X-ASMR-Request':'1'}, method='POST')
+        with urllib.request.urlopen(req) as result:
+            self.assertTrue(json.load(result)['ok'])
+        req = urllib.request.Request(base + '/api/state', headers={'Authorization':auth})
+        with urllib.request.urlopen(req) as result:
+            self.assertEqual(json.load(result)['settings']['watch_dir'], str(self.root))
+        payload = json.dumps({'watch_dir': str(self.root), 'mode':'manual', 'schedule':'03:00',
+                              'webdav_url':'https://example.invalid/dav', 'webdav_user':'test',
+                              'webdav_password':'sample-credential', 'emby_token':'sample-token'}).encode()
+        req = urllib.request.Request(base + '/api/settings', data=payload, headers={'Authorization':auth, 'X-ASMR-Request':'1'}, method='POST')
+        with urllib.request.urlopen(req) as result:
+            self.assertTrue(json.load(result)['ok'])
+        self.assertEqual(web.secret_file().stat().st_mode & 0o777, 0o600)
+        req = urllib.request.Request(base + '/api/state', headers={'Authorization':auth})
+        with urllib.request.urlopen(req) as result:
+            response = result.read()
+            self.assertNotIn(b'sample-credential', response)
+            self.assertNotIn(b'sample-token', response)
+            self.assertTrue(json.loads(response)['secret_status']['webdav_password'])
+        with zipfile.ZipFile(io.BytesIO(web.backup_bytes())) as archive:
+            self.assertNotIn(b'sample-credential', archive.read('settings.json'))
+            self.assertNotIn(b'sample-token', archive.read('settings.json'))
+        nested = self.root / 'sub'; nested.mkdir()
+        audio = nested / 'sample.flac'; audio.write_bytes(b'data')
+        os.utime(audio, (time.time()-300, time.time()-300))
+        req = urllib.request.Request(base + '/api/files', headers={'Authorization':auth})
+        with urllib.request.urlopen(req) as result:
+            self.assertIn('sub/sample.flac', json.load(result))
+        headers = {'Authorization':auth, 'X-ASMR-Request':'1'}
+        with patch.object(web.WORK, 'put'):
+            req = urllib.request.Request(base + '/api/scan', data=json.dumps({'file':'sub/sample.flac'}).encode(), headers=headers, method='POST')
+            with urllib.request.urlopen(req) as result:
+                self.assertIn('id', json.load(result))
+        req = urllib.request.Request(base + '/api/scan', data=json.dumps({'file':'../sample.flac'}).encode(), headers=headers, method='POST')
+        with self.assertRaises(urllib.error.HTTPError) as failure:
+            urllib.request.urlopen(req)
+        self.assertEqual(failure.exception.code, 400)
+
+    def test_segment_pagination_filtering_and_video_counts(self):
+        with web.connect() as db:
+            video = db.execute("INSERT INTO videos(path,status,size,mtime,updated) VALUES('recording.flac','done',1,1,1)").lastrowid
+            other = db.execute("INSERT INTO videos(path,status,size,mtime,updated) VALUES('other.flac','done',1,1,2)").lastrowid
+            db.executemany("INSERT INTO segments(video_id,start,end,kind,review) VALUES(?,?,?,'impact',?)",
+                           [(video, i, i + 1, 'pending' if i < 105 else 'correct') for i in range(108)] + [(other, 0, 1, 'pending')])
+        server = web.ThreadingHTTPServer(('127.0.0.1', 0), web.Handler)
+        server.password = 'example-password-long'
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        auth = 'Basic ' + base64.b64encode(b'admin:example-password-long').decode()
+        def get(path):
+            with urllib.request.urlopen(urllib.request.Request(base + path, headers={'Authorization': auth})) as result:
+                return json.load(result)
+        videos = get('/api/state')['videos']
+        self.assertEqual(next(v for v in videos if v['id'] == video)['pending_count'], 105)
+        self.assertEqual(next(v for v in videos if v['id'] == video)['reviewed_count'], 3)
+        first = get(f'/api/segments?video_id={video}&status=pending&page=0')
+        second = get(f'/api/segments?video_id={video}&status=pending&page=1')
+        self.assertEqual((first['total'], len(first['segments']), len(second['segments'])), (105, 100, 5))
+        self.assertEqual([s['start'] for s in second['segments']], list(range(100, 105)))
+        reviewed = get(f'/api/segments?video_id={video}&status=reviewed&page=0')
+        self.assertEqual((reviewed['total'], len(reviewed['segments'])), (3, 3))
+        self.assertEqual(get(f'/api/segments?video_id={video}&status=all')['total'], 108)
+        with self.assertRaises(urllib.error.HTTPError):
+            get(f'/api/segments?video_id={video}&status=invalid')
+
+    def test_profile_samples_delete_and_stale_feature_job(self):
+        from types import SimpleNamespace
+        folder = self.root / 'recordings'; folder.mkdir()
+        audio = folder / 'recording.flac'; audio.write_bytes(b'audio')
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+            profile = db.execute("INSERT INTO profiles(platform,name) VALUES('test','one')").lastrowid
+            other = db.execute("INSERT INTO profiles(platform,name) VALUES('test','two')").lastrowid
+            video = db.execute("INSERT INTO videos(path,profile_id,status,size,mtime,updated) VALUES(?,?,'done',1,1,1)", (str(audio), profile)).lastrowid
+            segment = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,note,features) VALUES(?,0,1,'manual','correct','tap','keep',?)", (video, json.dumps([1]*8))).lastrowid
+            db.execute("INSERT INTO boundary_samples VALUES(?,?)", (segment, json.dumps([1]*24)))
+        server = web.ThreadingHTTPServer(('127.0.0.1', 0), web.Handler)
+        server.password = 'example-password-long'
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        auth = 'Basic ' + base64.b64encode(b'admin:example-password-long').decode()
+        def request(path, data=None):
+            body = None if data is None else json.dumps(data).encode()
+            headers = {'Authorization': auth, 'X-ASMR-Request': '1'}
+            with urllib.request.urlopen(urllib.request.Request(base + path, data=body, headers=headers)) as result:
+                return json.load(result)
+        samples = request(f'/api/profile-samples?profile_id={profile}')
+        self.assertEqual(samples['total'], 1)
+        self.assertEqual(json.loads(samples['samples'][0]['boundary']), [1]*24)
+        self.assertEqual(request(f'/api/profile-samples?profile_id={other}')['total'], 0)
+        with self.assertRaises(urllib.error.HTTPError):
+            request('/api/profile-sample-delete', {'id': segment, 'profile_id': other, 'revision': 0})
+
+        started, resume = threading.Event(), threading.Event()
+        def decode(*args, **kwargs):
+            started.set()
+            if not resume.wait(5):
+                raise TimeoutError('feature job did not resume')
+            return SimpleNamespace(stdout=b'\0' * 64000)
+        with patch.object(web, 'ffmpeg', return_value='ffmpeg'), patch.object(web.subprocess, 'run', side_effect=decode):
+            job = threading.Thread(target=web.feature_job, args=(segment, 0)); job.start()
+            self.assertTrue(started.wait(5))
+            try:
+                request('/api/profile-sample-delete', {'id': segment, 'profile_id': profile, 'revision': 0})
+            finally:
+                resume.set(); job.join(10)
+            self.assertFalse(job.is_alive())
+        with web.connect() as db:
+            row = db.execute('SELECT * FROM segments WHERE id=?', (segment,)).fetchone()
+            self.assertIsNone(row['features'])
+            self.assertEqual((row['feature_revision'], row['review'], row['label'], row['note']), (1, 'correct', 'tap', 'keep'))
+            self.assertIsNone(db.execute('SELECT * FROM boundary_samples WHERE segment_id=?', (segment,)).fetchone())
+        with self.assertRaises(urllib.error.HTTPError):
+            request('/api/profile-sample-delete', {'id': segment, 'profile_id': profile, 'revision': 0})
+        self.assertEqual(request(f'/api/profile-samples?profile_id={profile}')['total'], 0)
+        self.assertTrue(audio.exists())
+
+    def test_migrate_legacy_schema(self):
+        with sqlite3.connect(':memory:') as db:
+            db.execute('CREATE TABLE segments(id INTEGER PRIMARY KEY)')
+            web.migrate_schema(db)
+            self.assertIn('feature_revision', [row[1] for row in db.execute('PRAGMA table_info(segments)')])
+
+
+if __name__ == '__main__':
+    unittest.main()

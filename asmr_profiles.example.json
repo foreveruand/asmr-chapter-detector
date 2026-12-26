@@ -1,0 +1,14 @@
+{
+  "profiles": [
+    {
+      "platform": "示例平台",
+      "name": "示例主播",
+      "audio_start_mode": "stereo_balance",
+      "ocr": {
+        "strong_keywords": ["示例结语"],
+        "weak_keywords": ["示例录播", "示例晚安"],
+        "dark_screen": false
+      }
+    }
+  ]
+}
