@@ -2,10 +2,39 @@ const $ = id => document.getElementById(id);
 let state = {segments: [], videos: [], profiles: []}, selected = null;
 let videoId = Number(localStorage.getItem('review-video')) || null, filter = ['pending','reviewed','all'].includes(localStorage.getItem('review-filter')) ? localStorage.getItem('review-filter') : 'pending', page = Math.max(0,Number(localStorage.getItem('review-page')) || 0), segmentTotal = 0, requestId = 0;
 const reviews = {pending:'待复核',correct:'正确',false_positive:'误报',uncertain:'不确定',missed:'人工补漏'};
-const kinds = {start_boundary:'起点候选',impact:'声音候选',manual:'人工标记'};
+const kinds = {start_boundary:'起点候选',ocr_end:'OCR 结束候选',impact:'声音候选',manual:'人工标记'};
 const featureNames=['音量 (dBFS)','音量波动 (dB)','左右声道音量差 (dB)','左右声道相关性','频谱质心 (Hz)','高频能量比例','频谱平坦度','静音比例'];
 let sampleProfile=null, samplePage=0, sampleTotal=0, sampleRequest=0;
 const filename = path => (path || '').split('/').pop();
+const taskDetails=document.createElement('div');$('videos').after(taskDetails);
+$('files').multiple=true;$('files').size=8;
+function renderTasks(data){
+  $('videos').replaceChildren();
+  const names={queued:'排队中',running:'分析中',paused:'已暂停',cancelling:'正在取消',cancelled:'已取消',done:'已完成',failed:'失败'};
+  const queued=data.videos.filter(v=>v.status==='queued').sort((a,b)=>a.queue_order-b.queue_order);
+  [...queued,...data.videos.filter(v=>v.status!=='queued')].forEach(v=>{
+    const row=document.createElement('div'),line=document.createElement('div');row.className='row';
+    const percent=v.duration ? Math.min(99,Math.floor(100*v.progress_seconds/v.duration)) : null;
+    const active=(data.history||[]).find(h=>h.video_id===v.id&&h.status==='running');
+    const eta=active&&v.status==='running'&&v.progress_seconds>0&&v.duration>v.progress_seconds?(Date.now()/1000-active.started)*(v.duration-v.progress_seconds)/v.progress_seconds:null;
+    text(line,`${filename(v.path)} · ${names[v.status]||v.status} · 已处理 ${formatTime(v.progress_seconds)}${v.status==='done'?' · 100%':percent===null?' · 总时长未知':` · ${percent}%`}${eta===null?'':` · 粗略剩余 ${formatTime(eta)}（含暂停时间）`}${v.error?' · '+v.error:''}`);row.append(line);
+    const controls=v.status==='paused'?[['resume','继续'],['cancel','取消']]:['running','queued'].includes(v.status)?[['pause','暂停'],['cancel','取消']]:[];
+    controls.forEach(([command,label])=>{const button=document.createElement('button');text(button,label);button.onclick=()=>action(async()=>{if(command==='cancel'&&!confirm('取消此检测任务？已保存的标注不会删除。'))return;await api('/api/task-control',{id:v.id,command});await refreshTasks()});row.append(button)});
+    if(['failed','cancelled'].includes(v.status)){const retry=document.createElement('button');text(retry,'重试');retry.onclick=()=>action(async()=>{await api('/api/task-retry',{id:v.id});await refreshTasks()});row.append(retry)}
+    if(v.status==='queued'){[['up','上移'],['down','下移']].forEach(([direction,label])=>{const button=document.createElement('button');text(button,label);button.onclick=()=>action(async()=>{await api('/api/task-order',{id:v.id,direction});await refreshTasks()});row.append(button)})}
+    $('videos').append(row);
+  });
+  taskDetails.replaceChildren();
+  const title=document.createElement('h3');text(title,'任务记录（最近 100 条）');taskDetails.append(title);
+  (data.history||[]).forEach(h=>{const line=document.createElement('div');line.className='row';text(line,`${filename(h.path)} · ${names[h.status]||h.status} · ${new Date(h.started*1000).toLocaleString()} · ${h.finished?Math.round(h.finished-h.started)+' 秒':'进行中'}${h.error?' · '+h.error:''}`);taskDetails.append(line)});
+  const featureTitle=document.createElement('h3');text(featureTitle,'特征提取（最近 100 条）');taskDetails.append(featureTitle);
+  (data.features||[]).forEach(f=>{const line=document.createElement('div');line.className='row';text(line,`${filename(f.path)} · 片段 ${f.segment_id} · ${names[f.status]||f.status} · ${f.completed}/${f.total}${f.error?' · '+f.error:''}`);taskDetails.append(line)});
+  const logTitle=document.createElement('h3');text(logTitle,'本次运行事件日志');taskDetails.append(logTitle);
+  (data.events||[]).slice().reverse().forEach(e=>{const line=document.createElement('div');line.className='row';text(line,`${new Date(e.time*1000).toLocaleTimeString()} · ${e.message}`);taskDetails.append(line)});
+  const serviceTitle=document.createElement('h3'),serviceNote=document.createElement('p');text(serviceTitle,'服务日志（最近 500 条）');text(serviceNote,'为保护凭据和 OCR 文字，网页仅显示脱敏诊断；完整详情请在服务器查看服务日志。');serviceNote.className='muted';taskDetails.append(serviceTitle,serviceNote);
+  (data.logs||[]).slice().reverse().forEach(e=>{const line=document.createElement('div');line.className='row';text(line,`${new Date(e.time*1000).toLocaleTimeString()} · ${e.level} · ${e.message}`);taskDetails.append(line)});
+}
+async function refreshTasks(){const data=await api('/api/state');renderTasks(data);return data}
 function curveChart(name, points, xLabel, connect=true){
   const ns='http://www.w3.org/2000/svg',card=document.createElement('div'),title=document.createElement('strong'),svg=document.createElementNS(ns,'svg'),summary=document.createElement('div');
   card.className='curve-card';text(title,name);svg.setAttribute('viewBox','0 0 600 175');svg.setAttribute('role','img');svg.setAttribute('aria-label',`${name}，${points.length} 个采样点`);
@@ -50,6 +79,8 @@ extra.querySelector('#emby-threshold').min='0';extra.querySelector('#emby-thresh
 const autoLabel=document.createElement('label'), autoInput=document.createElement('input');autoInput.type='checkbox';autoInput.id='emby-auto';autoLabel.append(autoInput,' 扫描后自动替换 Emby 章节（实验性）');extra.append(autoLabel);
 settingsCard.insertBefore(extra,$('settings-save'));
 const secretNote=document.createElement('p');secretNote.className='muted';secretNote.textContent='凭据以本地文件权限 0600 保存，不包含在备份中；请只通过可信加密网络访问此页面。';settingsCard.append(secretNote);
+const ocrEnabledLabel=document.createElement('label'),ocrEnabled=document.createElement('input');ocrEnabled.type='checkbox';ocrEnabled.id='ocr-enabled';ocrEnabledLabel.append(ocrEnabled,' 启用 OCR 结束候选（需安装 OCR 依赖及已确认起点）');$('ocr-weak').parentElement.after(ocrEnabledLabel);
+$('profile-save').nextElementSibling.textContent='声道平衡策略和 OCR 结果均为未经校准的候选，须人工复核；OCR 需要先确认本场 ASMR 正式开始，再重新扫描。';
 const text = (el, value) => { el.textContent = value == null ? '' : String(value); };
 const timelineCard=document.createElement('div'), timelineTitle=document.createElement('h3'), timelineNote=document.createElement('p'), timeline=document.createElement('div'), timelineExport=document.createElement('a');
 timelineCard.className='card';timelineTitle.textContent='节目时间线';timelineNote.className='muted';timeline.className='timeline';timelineExport.className='button';timelineExport.textContent='导出当前录播标注';timelineCard.append(timelineTitle,timelineNote,timeline,timelineExport);document.querySelector('#review .columns').before(timelineCard);
@@ -85,7 +116,7 @@ function selectSegment(segment) {
   text($('position'), reviews[segment.review] || segment.review);
   $('start').value=formatTime(segment.start); $('end').value=formatTime(segment.end); $('label').value=segment.label || (segment.kind==='start_boundary' ? 'ASMR正式开始' : ''); $('note').value=segment.note;
   $('audio').src=`/api/audio?id=${segment.id}`;
-  let hint='暂无相似样本'; if(segment.suggestion) { try {const s=JSON.parse(segment.suggestion),m=s.matches;hint=m?['positive','negative'].filter(k=>m[k]).map(k=>`${k==='positive'?'正确样本':'误报样本'}：${m[k].label || '未分类'} · 距离 ${m[k].distance}`).join('；')+ '（距离非概率，不自动降级）':`最近样本：${s.nearest_label || '未分类'} · ${s.nearest_review} · 距离 ${s.distance}（非概率）`;} catch {} }
+  let hint='暂无相似样本'; if(segment.suggestion) { try {const s=JSON.parse(segment.suggestion),m=s.matches;hint=s.notice|| (m?['positive','negative'].filter(k=>m[k]).map(k=>`${k==='positive'?'正确样本':'误报样本'}：${m[k].label || '未分类'} · 距离 ${m[k].distance}`).join('；')+ '（距离非概率，不自动降级）':`最近样本：${s.nearest_label || '未分类'} · ${s.nearest_review} · 距离 ${s.distance}（非概率）`);} catch {} }
   text($('suggestion'), hint);
   renderSegments();
 }
@@ -112,8 +143,8 @@ function render() {
   bulkButton.disabled=!(state.videos.find(v=>v.id===videoId)?.pending_count);undoButton.disabled=!localStorage.getItem('review-batch-'+videoId);
   chapterPreview.textContent=state.emby_results?.find(r=>r.video_id===videoId)?.message || '尚无写入记录';
   $('recordings').replaceChildren();state.videos.forEach(v=>{const b=document.createElement('button'), name=document.createElement('strong'), meta=document.createElement('span');b.className='item'+(v.id===videoId?' active':'');text(name,filename(v.path));text(meta,`${v.profile || '未匹配主播'} · 待复核 ${v.pending_count} · 已复核 ${v.reviewed_count}`);b.append(name,meta);b.onclick=()=>action(async()=>{videoId=v.id;localStorage.setItem('review-video',String(videoId));selected=null;page=0;render();await loadSegments()});$('recordings').append(b)});
-  $('profile-list').replaceChildren(); state.profiles.forEach(p=>{const row=document.createElement('div');row.className='row';const label=document.createElement('span');text(label,`${p.platform} / ${p.name} · ${p.samples} 条特征样本`);const view=document.createElement('button');text(view,'查看样本');view.onclick=()=>action(async()=>{sampleProfile=p;samplePage=0;await loadSamples()});const edit=document.createElement('button');text(edit,'编辑');edit.onclick=()=>{let c={};try{c=JSON.parse(p.config)}catch{};$('platform').value=p.platform;$('profile-name').value=p.name;$('ocr-strong').value=(c.ocr?.strong_keywords||[]).join(',');$('ocr-weak').value=(c.ocr?.weak_keywords||[]).join(',');$('audio-mode').value=c.audio_start_mode||''};row.append(label,' ',view,' ',edit);$('profile-list').append(row)});
-  $('videos').replaceChildren(); $('manual-video').replaceChildren(); state.videos.forEach(v=>{const row=document.createElement('div');row.className='row';text(row,`${filename(v.path)} · ${v.status}${v.error?' · '+v.error:''}`);$('videos').append(row);option($('manual-video'),v.id,filename(v.path))});$('manual-video').value=String(videoId || '');
+  $('profile-list').replaceChildren(); state.profiles.forEach(p=>{const row=document.createElement('div');row.className='row';const label=document.createElement('span');text(label,`${p.platform} / ${p.name} · ${p.samples} 条特征样本`);const view=document.createElement('button');text(view,'查看样本');view.onclick=()=>action(async()=>{sampleProfile=p;samplePage=0;await loadSamples()});const edit=document.createElement('button');text(edit,'编辑');edit.onclick=()=>{let c={};try{c=JSON.parse(p.config)}catch{};$('platform').value=p.platform;$('profile-name').value=p.name;$('ocr-strong').value=(c.ocr?.strong_keywords||[]).join(',');$('ocr-weak').value=(c.ocr?.weak_keywords||[]).join(',');ocrEnabled.checked=c.ocr?.enabled===true;$('audio-mode').value=c.audio_start_mode||''};row.append(label,' ',view,' ',edit);$('profile-list').append(row)});
+  renderTasks(state); $('manual-video').replaceChildren(); state.videos.forEach(v=>option($('manual-video'),v.id,filename(v.path)));$('manual-video').value=String(videoId || '');
   $('watch-dir').value=state.settings.watch_dir;$('mode').value=state.settings.mode;$('schedule').value=state.settings.schedule;$('scan-subdirectories').checked=state.settings.scan_subdirectories;
   $('temp-dir').value=state.settings.temp_dir;$('ffmpeg').value=state.settings.ffmpeg;$('webdav-url').value=state.settings.webdav_url;$('webdav-user').value=state.settings.webdav_user;$('emby-url').value=state.settings.emby_url;$('emby-db').value=state.settings.emby_db;
   $('emby-auto').checked=state.settings.emby_auto;$('emby-threshold').value=state.settings.emby_threshold;document.querySelector('header .pill').textContent=state.auto_emby;
@@ -154,10 +185,15 @@ $('loop').onchange=()=>{if($('loop').checked)try{loopRange()}catch(e){$('loop').
 $('audio').addEventListener('timeupdate',()=>{if(!selected || !$('loop').checked)return;try{const {start,end}=loopRange(),a=$('audio');if(a.currentTime>=end || a.currentTime<start)a.currentTime=start}catch(e){$('loop').checked=false;notify(e.message)}});
 document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.repeat||$('evidence-dialog').open||!$('review').classList.contains('active')||e.target.closest('input,textarea,select,audio'))return;if(e.code==='Space'){if(e.target.closest('button,summary'))return;e.preventDefault();const a=$('audio');if(selected){if(a.paused)a.play().catch(()=>{});else a.pause()}}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();document.querySelector(`[data-seek="${e.key==='ArrowLeft'?'-5':'5'}"]`).click()}else if(['1','2','3'].includes(e.key)){e.preventDefault();document.querySelectorAll('.mark')[Number(e.key)-1].click()}});
 $('settings-save').onclick=()=>action(async()=>{await api('/api/settings',{watch_dir:$('watch-dir').value,mode:$('mode').value,schedule:$('schedule').value,scan_subdirectories:$('scan-subdirectories').checked,temp_dir:$('temp-dir').value,ffmpeg:$('ffmpeg').value,webdav_url:$('webdav-url').value,webdav_user:$('webdav-user').value,webdav_password:$('webdav-password').value,emby_url:$('emby-url').value,emby_db:$('emby-db').value,emby_token:$('emby-token').value,emby_auto:$('emby-auto').checked,emby_threshold:$('emby-threshold').value});$('webdav-password').value='';$('emby-token').value='';notify('设置已保存');await refresh()});
-$('profile-save').onclick=()=>action(async()=>{const split=x=>x.split(',').map(s=>s.trim()).filter(Boolean);await api('/api/profile',{platform:$('platform').value,name:$('profile-name').value,config:{audio_start_mode:$('audio-mode').value||null,ocr:{strong_keywords:split($('ocr-strong').value),weak_keywords:split($('ocr-weak').value)}}});notify('配置已保存');await refresh()});
+$('profile-save').onclick=()=>action(async()=>{const split=x=>x.split(',').map(s=>s.trim()).filter(Boolean);await api('/api/profile',{platform:$('platform').value,name:$('profile-name').value,config:{audio_start_mode:$('audio-mode').value||null,ocr:{enabled:ocrEnabled.checked,strong_keywords:split($('ocr-strong').value),weak_keywords:split($('ocr-weak').value)}}});notify('配置已保存');await refresh()});
 let filesRequest=0;
 $('refresh-files').onclick=()=>action(async()=>{const token=++filesRequest, files=await api('/api/files');if(token!==filesRequest)return;$('files').replaceChildren();files.forEach(f=>option($('files'),f,f))});
-$('scan').onclick=()=>action(async()=>{if(!$('files').value)throw Error('请先选择文件');await api('/api/scan',{file:$('files').value});notify('任务已加入队列');await refresh()});
+$('scan').onclick=()=>action(async()=>{const files=Array.from($('files').selectedOptions,x=>x.value);if(!files.length)throw Error('请先选择文件');let added=0,failed=0;for(const file of files){try{await api('/api/scan',{file});added++}catch{failed++}}notify(`已提交 ${added} 个文件${failed?`，${failed} 个提交失败，请检查文件状态`:''}`);await refresh()});
 $('webdav').onclick=()=>action(async()=>{if(!confirm('将包含本地标注与主播配置的备份上传至已配置的 WebDAV？'))return;const result=await api('/api/webdav',{});notify('上传完成：'+result.name)});
+const davList=document.createElement('select'),davRefresh=document.createElement('button'),davRestore=document.createElement('button');
+davRefresh.textContent='刷新远程备份';davRestore.textContent='恢复所选远程备份';$('webdav').parentElement.append(davList,davRefresh,davRestore);
+davRefresh.onclick=()=>action(async()=>{const result=await api('/api/webdav-list');davList.replaceChildren();result.backups.forEach(name=>option(davList,name,name));notify(`远程备份 ${result.backups.length} 个`)});
+davRestore.onclick=()=>action(async()=>{if(!davList.value)throw Error('请先选择远程备份');if(!confirm('恢复将覆盖当前数据，先保存回退副本并关闭自动监测和自动写入。是否继续？'))return;await api('/api/webdav-restore',{name:davList.value});await refresh();notify('远程备份恢复完成')});
 $('restore').onchange=()=>action(async()=>{const file=$('restore').files[0];if(!file||!confirm('恢复会覆盖当前数据，继续吗？'))return;await api('/api/restore',file,true);notify('恢复完成；恢复前数据已在服务器保留');await refresh()});
 action(()=>refresh(true));
+setInterval(()=>{if(!document.hidden)refreshTasks().catch(()=>{})},5000);

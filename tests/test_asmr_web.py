@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import os
+import queue
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -44,6 +45,124 @@ class WebTests(unittest.TestCase):
         outside = self.root / 'outside.flac'; outside.write_bytes(b'fake')
         with self.assertRaises(ValueError):
             web.enqueue(outside)
+
+    def test_restart_requeues_interrupted_scan_and_preserves_annotations(self):
+        with web.connect() as db:
+            video = db.execute("INSERT INTO videos(path,status,size,mtime,updated) VALUES('/example.flac','running',1,1,1)").lastrowid
+            db.execute("INSERT INTO segments(video_id,start,end,kind,review) VALUES(?,0,1,'manual','missed')", (video,))
+            db.execute("INSERT INTO scan_history(video_id,status,started) VALUES(?,'running',1)", (video,))
+        with patch.object(web.WORK, 'put') as put:
+            web.init()
+            put.assert_called_once_with(('scan', video))
+        with web.connect() as db:
+            self.assertEqual(db.execute('SELECT status FROM videos').fetchone()[0], 'queued')
+            self.assertEqual(db.execute('SELECT status FROM scan_history').fetchone()[0], 'interrupted')
+            self.assertEqual(db.execute('SELECT count(*) FROM segments').fetchone()[0], 1)
+
+    def test_cancelled_scan_progress_stops(self):
+        with web.connect() as db:
+            video = db.execute("INSERT INTO videos(path,status,size,mtime,updated) VALUES('/example.flac','cancelling',1,1,1)").lastrowid
+        with self.assertRaises(web.ScanCancelled):
+            web.scan_progress(video, 5)
+
+    def test_progress_updates_and_restore_rejects_feature_work(self):
+        with web.connect() as db:
+            video = db.execute("INSERT INTO videos(path,status,size,mtime,updated) VALUES('/example.flac','running',1,1,1)").lastrowid
+        web.scan_progress(video, 5)
+        with web.connect() as db:
+            self.assertEqual(db.execute('SELECT progress_seconds FROM videos').fetchone()[0], 5)
+            db.execute("UPDATE videos SET status='done'")
+            db.execute("INSERT INTO feature_status(segment_id,revision,status) VALUES(1,0,'running')")
+        with self.assertRaisesRegex(ValueError, '特征提取'):
+            web.restore(b'')
+
+    def test_queue_reordering_is_persistent_and_preserves_feature_slots(self):
+        work = queue.Queue()
+        with web.connect() as db:
+            ids = [db.execute("INSERT INTO videos(path,status,size,mtime,updated,queue_order) VALUES(?,'queued',1,1,1,?)", (str(i), i)).lastrowid for i in range(3)]
+        for item in [('scan', ids[0]), ('feature', (4, 1)), ('scan', ids[1]), ('scan', ids[2])]:
+            work.put(item)
+        with patch.object(web, 'WORK', work):
+            web.reorder_scan(ids[2], 'up')
+            self.assertEqual(list(work.queue), [('scan', ids[0]), ('feature', (4, 1)), ('scan', ids[2]), ('scan', ids[1])])
+            with web.connect() as db:
+                ordered = [r[0] for r in db.execute('SELECT id FROM videos ORDER BY queue_order')]
+            self.assertEqual(ordered, [ids[0], ids[2], ids[1]])
+            with self.assertRaises(ValueError):
+                web.reorder_scan(ids[0], 'up')
+
+    def test_webdav_list_is_confined_to_configured_directory(self):
+        web.private_json(web.config_file(), {'webdav_url': 'https://example.invalid/dav/'})
+        xml = b'''<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/asmr-backup-20260102-030405.zip</d:href></d:response>
+          <d:response><d:href>/dav/sub/asmr-backup-20260102-030405.zip</d:href></d:response>
+          <d:response><d:href>https://other.invalid/dav/asmr-backup-20260102-030405.zip</d:href></d:response>
+          <d:response><d:href>/dav/%2e%2e/asmr-backup-20260102-030405.zip</d:href></d:response>
+        </d:multistatus>'''
+        with patch.object(web, 'webdav_request', return_value=xml):
+            self.assertEqual(web.list_webdav(), ['asmr-backup-20260102-030405.zip'])
+        with patch.object(web, 'webdav_request', return_value=b'<!DOCTYPE x [<!ENTITY x "test">]><x/>'):
+            with self.assertRaises(ValueError):
+                web.list_webdav()
+        with self.assertRaises(ValueError):
+            web.webdav_request('GET', '../review.db')
+
+    def test_optional_candidates_require_confirmation_and_remain_unconfirmed(self):
+        from src import asmr_detector
+        config = {'audio_start_mode': 'stereo_balance', 'ocr': {'enabled': True, 'strong_keywords': ['example']}}
+        with patch.object(web, 'scan_progress'), patch.object(web, 'ffmpeg', return_value='ffmpeg'), patch.object(asmr_detector, 'detect_duozhi_start', return_value=200), patch.object(asmr_detector, 'detect_end', return_value=500) as end:
+            candidates, notices = web.optional_candidates(1, self.root / 'video.mkv', config, None, 1000, 1000)
+            self.assertEqual(candidates[0][2], 'start_boundary')
+            self.assertTrue(notices)
+            end.assert_not_called()
+            candidates, notices = web.optional_candidates(1, self.root / 'video.mkv', config, 200, 1000, 1000)
+            self.assertEqual([c[2] for c in candidates], ['start_boundary', 'ocr_end'])
+            self.assertFalse(notices)
+            from src.asmr_web_emby import chapter_candidates
+            rows = [{'id': i, 'start': c[0], 'label': '', 'review': 'pending', 'suggestion': json.dumps({'notice': c[3]})} for i, c in enumerate(candidates)]
+            self.assertEqual(chapter_candidates(rows, 2, 1000)['chapters'], [])
+
+    def test_webdav_download_limits_and_uses_configured_origin(self):
+        from types import SimpleNamespace
+        web.private_json(web.config_file(), {'webdav_url': 'https://example.invalid/dav', 'webdav_user': 'user'})
+        web.private_json(web.secret_file(), {'webdav_password': 'test-password'})
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self, limit): return b'x' * limit
+        opener = SimpleNamespace(open=lambda request, timeout: Response())
+        with patch.object(web.urllib.request, 'build_opener', return_value=opener) as build:
+            with self.assertRaisesRegex(ValueError, '过大'):
+                web.webdav_request('GET', 'asmr-backup-20260102-030405.zip')
+            self.assertIsInstance(build.call_args.args[0], web.NoRedirect)
+
+    def test_service_log_does_not_expose_exception_text(self):
+        import logging
+        handler = web.WebLogHandler()
+        web.SERVICE_LOGS.clear()
+        try:
+            raise ValueError('sensitive value')
+        except ValueError:
+            record = logging.LogRecord('third-party', logging.ERROR, '/path/private.py', 1, 'sensitive value', (), __import__('sys').exc_info())
+            handler.emit(record)
+        self.assertNotIn('sensitive value', web.SERVICE_LOGS[-1]['message'])
+        self.assertNotIn('/path/private.py', web.SERVICE_LOGS[-1]['message'])
+        self.assertIn('ValueError', web.SERVICE_LOGS[-1]['message'])
+
+    def test_ocr_candidate_uses_real_ffmpeg_frames(self):
+        import imageio_ffmpeg
+        from src import asmr_detector
+        executable = imageio_ffmpeg.get_ffmpeg_exe()
+        video = self.root / 'sample.mkv'
+        subprocess.run([executable, '-v', 'error', '-f', 'lavfi', '-i', 'color=white:s=64x64:r=1:d=20', '-c:v', 'mpeg4', '-y', str(video)], check=True)
+        class FakeOCR:
+            def read(self, frame):
+                return 'example ending'
+        config = {'ocr': {'enabled': True, 'strong_keywords': ['example ending'], 'dark_screen': False}}
+        with patch.object(web, 'scan_progress'), patch.object(web, 'ffmpeg', return_value=executable), patch.object(asmr_detector, 'OcrEngine', FakeOCR):
+            candidates, notices = web.optional_candidates(1, video, config, 0, 20, 20)
+        self.assertFalse(notices)
+        self.assertEqual(candidates[0][2], 'ocr_end')
 
     def test_media_files_in_subdirectories_excludes_external_symlinks(self):
         folder = self.root / 'recordings'; folder.mkdir()
@@ -382,10 +501,12 @@ class WebTests(unittest.TestCase):
         from src import asmr_report
         folder = self.root / 'recordings'; folder.mkdir()
         audio = folder / 'recording.flac'; audio.write_bytes(b'fake')
+        os.utime(audio, (time.time()-300, time.time()-300))
         with web.connect() as db:
             db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
             profile = db.execute("INSERT INTO profiles(platform,name) VALUES('test','one')").lastrowid
-            video = db.execute("INSERT INTO videos(path,profile_id,size,mtime,updated) VALUES(?,?,1,1,1)", (str(audio), profile)).lastrowid
+            stat = audio.stat()
+            video = db.execute("INSERT INTO videos(path,profile_id,size,mtime,updated) VALUES(?,?,?,?,1)", (str(audio), profile, stat.st_size, stat.st_mtime)).lastrowid
             db.executemany("INSERT INTO segments(video_id,start,end,kind,review,label,features) VALUES(?,0,1,'manual',?,?,?)", [(video, 'correct', 'positive', json.dumps([1]*8)), (video, 'false_positive', 'negative', json.dumps([0]*8))])
         with patch.object(asmr_report, 'scan', return_value=(np.zeros((3, 8)), [(1, 2)])), patch.object(asmr_report, 'stereo_candidates', return_value=[]), patch.object(web, 'ffmpeg', return_value='ffmpeg'):
             web.scan_job(video)

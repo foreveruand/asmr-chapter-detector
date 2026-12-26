@@ -1043,7 +1043,7 @@ def detect_duozhi_transition(imbalance, levels):
     return None
 
 
-def detect_duozhi_start(video_path, ffmpeg):
+def detect_duozhi_start(video_path, ffmpeg, progress=None):
     """仅分析前 1000 秒；没有充分证据时不猜测起点。"""
     cmd = [ffmpeg, "-nostdin", "-v", "error", "-i", video_path,
            "-t", "1000", "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "4000",
@@ -1051,16 +1051,22 @@ def detect_duozhi_start(video_path, ffmpeg):
     levels, imbalance, pending = [], [], np.empty((0, 2), dtype=np.int16)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         assert proc.stdout is not None
-        for block in _iter_stereo_pcm(proc.stdout):
-            samples = np.concatenate((pending, block))
-            count = len(samples) // 20000
-            if count:
-                frames = samples[:count * 20000].reshape(count, 20000, 2).astype(np.float32) / 32768
-                power = np.mean(frames * frames, axis=1)
-                levels.extend((10 * np.log10(np.mean(power, axis=1) + 1e-12)).tolist())
-                imbalance.extend(np.abs(10 * np.log10((power[:, 0] + 1e-12) /
-                                                     (power[:, 1] + 1e-12))).tolist())
-            pending = samples[count * 20000:]
+        try:
+            for block in _iter_stereo_pcm(proc.stdout):
+                if progress:
+                    progress()
+                samples = np.concatenate((pending, block))
+                count = len(samples) // 20000
+                if count:
+                    frames = samples[:count * 20000].reshape(count, 20000, 2).astype(np.float32) / 32768
+                    power = np.mean(frames * frames, axis=1)
+                    levels.extend((10 * np.log10(np.mean(power, axis=1) + 1e-12)).tolist())
+                    imbalance.extend(np.abs(10 * np.log10((power[:, 0] + 1e-12) /
+                                                         (power[:, 1] + 1e-12))).tolist())
+                pending = samples[count * 20000:]
+        except BaseException:
+            proc.kill()
+            raise
         if proc.wait():
             raise DetectionError("音频解码失败")
     start = detect_duozhi_transition(imbalance, levels)

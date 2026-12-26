@@ -83,6 +83,7 @@ def test_scan_triggers_auto_write_only_when_enabled(tmp_path):
     from src import asmr_report
     folder = tmp_path / 'videos'; folder.mkdir()
     video = folder / 'recording.mkv'; video.write_bytes(b'fake')
+    os.utime(video, (time.time()-300, time.time()-300))
     data = tmp_path / 'data'
     with patch.object(asmr_web, 'DATA', data), patch.object(asmr_web, 'DB', data / 'review.db'):
         asmr_web.init()

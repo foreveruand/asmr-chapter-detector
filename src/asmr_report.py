@@ -13,7 +13,7 @@ from src.asmr_audio import SAMPLE_RATE, FEATURE_NAMES, AudioAnalysisError, _seco
 from src.asmr_detector import scan_pcm
 
 
-def scan(video: str, ffmpeg: str = "ffmpeg") -> tuple[np.ndarray, list]:
+def scan(video: str, ffmpeg: str = "ffmpeg", progress=None) -> tuple[np.ndarray, list]:
     command = [ffmpeg, "-nostdin", "-v", "error", "-threads", "1", "-i", video,
                "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(SAMPLE_RATE),
                "-af", "aresample=async=1:first_pts=0", "-f", "s16le", "-"]
@@ -25,8 +25,14 @@ def scan(video: str, ffmpeg: str = "ffmpeg") -> tuple[np.ndarray, list]:
                 def samples():
                     for pcm in _seconds(process.stdout):
                         rows.append(features_for_second(pcm))
+                        if progress:
+                            progress(len(rows))
                         yield pcm
-                _, impacts = scan_pcm(samples(), 0)
+                try:
+                    _, impacts = scan_pcm(samples(), 0)
+                except BaseException:
+                    process.kill()
+                    raise
                 code = process.wait()
             if code:
                 errors.seek(0)

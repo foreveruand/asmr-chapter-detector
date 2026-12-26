@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 import datetime as dt
 import hashlib
 import hmac
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +40,34 @@ VIDEO_EXTENSIONS = {".mkv", ".mp4", ".flac", ".mka", ".wav", ".mp3", ".m4a", ".a
 LOCK = threading.RLock()
 EVIDENCE_LOCK = threading.Lock()
 WORK = queue.Queue()
+EVENTS = deque(maxlen=200)
+SERVICE_LOGS = deque(maxlen=500)
+
+
+class WebLogHandler(logging.Handler):
+    """Expose bounded diagnostics without paths, OCR text, or credentials."""
+    def emit(self, record):
+        try:
+            if record.name == 'root' and record.pathname == __file__:
+                message = record.getMessage()
+            elif record.levelno >= logging.WARNING:
+                message = f'{record.name}：检测过程警告或错误，详情请查看服务日志'
+            else:
+                return
+            if record.exc_info:
+                exc_type, _, trace = record.exc_info
+                frames = []
+                while trace:
+                    frames.append(f'{trace.tb_frame.f_code.co_name}:{trace.tb_lineno}')
+                    trace = trace.tb_next
+                message += f'（{exc_type.__name__}；调用位置 {" → ".join(frames[-8:])}）'
+            SERVICE_LOGS.append({'time': record.created, 'level': record.levelname, 'message': message})
+        except Exception:
+            self.handleError(record)
+
+
+def event(message):
+    EVENTS.append({"time": time.time(), "message": message})
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,name TEXT NOT NULL,config TEXT NOT NULL DEFAULT '{}', UNIQUE(platform,name));
@@ -45,6 +75,8 @@ CREATE TABLE IF NOT EXISTS videos(id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQ
 CREATE TABLE IF NOT EXISTS segments(id INTEGER PRIMARY KEY,video_id INTEGER NOT NULL,start REAL NOT NULL,end REAL NOT NULL,kind TEXT NOT NULL,review TEXT NOT NULL DEFAULT 'pending',label TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT 'detector',features TEXT,suggestion TEXT NOT NULL DEFAULT '',feature_revision INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(video_id) REFERENCES videos(id));
 CREATE TABLE IF NOT EXISTS boundary_samples(segment_id INTEGER PRIMARY KEY, vector TEXT NOT NULL, FOREIGN KEY(segment_id) REFERENCES segments(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS emby_results(video_id INTEGER PRIMARY KEY, message TEXT NOT NULL, updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS scan_history(id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL, status TEXT NOT NULL, started REAL NOT NULL, finished REAL, seconds INTEGER NOT NULL DEFAULT 0, error TEXT);
+CREATE TABLE IF NOT EXISTS feature_status(segment_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, status TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, error TEXT);
 """
 
 
@@ -61,13 +93,23 @@ def migrate_schema(db):
         db.execute("ALTER TABLE segments ADD COLUMN feature_revision INTEGER NOT NULL DEFAULT 0")
     if "review_batch" not in {row[1] for row in db.execute("PRAGMA table_info(segments)")}:
         db.execute("ALTER TABLE segments ADD COLUMN review_batch TEXT")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(videos)")}
+    for name, definition in (("progress_seconds", "INTEGER NOT NULL DEFAULT 0"), ("duration", "REAL"), ("queue_order", "INTEGER NOT NULL DEFAULT 0")):
+        if name not in columns:
+            db.execute(f"ALTER TABLE videos ADD COLUMN {name} {definition}")
 
 
 def init():
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
     with connect() as db:
         migrate_schema(db)
-        db.execute("UPDATE videos SET status='failed',error='服务中断，请重新提交' WHERE status IN ('queued','running')")
+        db.execute("UPDATE scan_history SET status='interrupted',finished=? WHERE status='running'", (time.time(),))
+        db.execute("UPDATE videos SET status='queued',error='服务中断，已重新排队',progress_seconds=0 WHERE status IN ('queued','running','paused')")
+        db.execute("UPDATE videos SET status='cancelled' WHERE status='cancelling'")
+        pending = [r[0] for r in db.execute("SELECT id FROM videos WHERE status='queued' ORDER BY queue_order,updated,id")]
+        db.execute("UPDATE feature_status SET status='failed',error='服务中断，请重新保存标注' WHERE status IN ('queued','running')")
+    for video_id in pending:
+        WORK.put(("scan", video_id))
 
 
 def config_file():
@@ -169,19 +211,42 @@ def enqueue(path, force=False):
         if temp_dir.is_dir() and any(path.stem in item.name and item.name.endswith('.parts') for item in temp_dir.iterdir()):
             raise ValueError("文件仍在录制或合并")
         current = db.execute("SELECT * FROM videos WHERE path=?", (str(path),)).fetchone()
-        if current and current["status"] in ("running", "queued"):
+        if current and current["status"] in ("running", "queued", "paused", "cancelling"):
             return current["id"]
-        if current and not force and current["status"] in ("done", "failed") and current["size"] == stat.st_size and current["mtime"] == stat.st_mtime:
+        if current and not force and current["status"] in ("done", "failed", "cancelled") and current["size"] == stat.st_size and current["mtime"] == stat.st_mtime:
             return current["id"]
         match = re.match(r"^\[[^\]]+\]\[([^\]]+)\]\[([^\]]+)\]", path.name)
         profile_id = None
         if match:
             db.execute("INSERT OR IGNORE INTO profiles(platform,name) VALUES (?,?)", (match[1], match[2]))
             profile_id = db.execute("SELECT id FROM profiles WHERE platform=? AND name=?", (match[1], match[2])).fetchone()[0]
-        db.execute("INSERT INTO videos(path,profile_id,status,size,mtime,updated) VALUES(?,?,'queued',?,?,?) ON CONFLICT(path) DO UPDATE SET status='queued',profile_id=excluded.profile_id,size=excluded.size,mtime=excluded.mtime,error=NULL,updated=excluded.updated", (str(path), profile_id, stat.st_size, stat.st_mtime, time.time()))
+        db.execute("INSERT INTO videos(path,profile_id,status,size,mtime,updated) VALUES(?,?,'queued',?,?,?) ON CONFLICT(path) DO UPDATE SET status='queued',profile_id=excluded.profile_id,size=excluded.size,mtime=excluded.mtime,error=NULL,updated=excluded.updated,progress_seconds=0,duration=NULL", (str(path), profile_id, stat.st_size, stat.st_mtime, time.time()))
         video_id = db.execute("SELECT id FROM videos WHERE path=?", (str(path),)).fetchone()[0]
+        db.execute("UPDATE videos SET queue_order=? WHERE id=?", (time.time_ns() // 1000, video_id))
     WORK.put(("scan", video_id))
+    event(f"检测任务 {video_id} 已加入队列")
     return video_id
+
+
+def reorder_scan(video_id, direction):
+    if direction not in ('up', 'down'):
+        raise ValueError('队列方向无效')
+    with LOCK, WORK.mutex:
+        scans = [(i, item[1]) for i, item in enumerate(WORK.queue) if item[0] == 'scan']
+        index = next((i for i, (_, ident) in enumerate(scans) if ident == video_id), None)
+        other = None if index is None else index + (-1 if direction == 'up' else 1)
+        if other is None or not 0 <= other < len(scans):
+            raise ValueError('任务不在等待队列中或已到队列边界')
+        first, second = scans[index][0], scans[other][0]
+        with connect() as db:
+            states = db.execute("SELECT id,status FROM videos WHERE id IN (?,?)", (video_id, scans[other][1])).fetchall()
+            if len(states) != 2 or any(row['status'] != 'queued' for row in states):
+                raise ValueError('仅能调整等待中的任务')
+            ordered = [ident for _, ident in scans]
+            ordered[index], ordered[other] = ordered[other], ordered[index]
+            base = time.time_ns() // 1000
+            db.executemany('UPDATE videos SET queue_order=? WHERE id=?', [(base + i, ident) for i, ident in enumerate(ordered)])
+        WORK.queue[first], WORK.queue[second] = WORK.queue[second], WORK.queue[first]
 
 
 def ffmpeg():
@@ -218,6 +283,24 @@ def segment_evidence(path, second):
         EVIDENCE_LOCK.release()
 
 
+class ScanCancelled(Exception):
+    pass
+
+
+def scan_progress(video_id, seconds):
+    # Check control state each second, but avoid a database write for each frame.
+    while True:
+        with LOCK, connect() as db:
+            row = db.execute("SELECT status FROM videos WHERE id=?", (video_id,)).fetchone()
+            if not row or row['status'] in ('cancelled', 'cancelling'):
+                raise ScanCancelled()
+            if row['status'] != 'paused':
+                if seconds % 5 == 0:
+                    db.execute("UPDATE videos SET progress_seconds=? WHERE id=?", (seconds, video_id))
+                return
+        time.sleep(.5)
+
+
 def worker():
     while True:
         kind, item_id = WORK.get()
@@ -226,28 +309,98 @@ def worker():
                 scan_job(item_id)
             else:
                 feature_job(*item_id)
-        except Exception:
+        except ScanCancelled:
+            with LOCK, connect() as db:
+                db.execute("UPDATE videos SET status='cancelled',updated=? WHERE id=? AND status='cancelling'", (time.time(), item_id))
+                db.execute("UPDATE scan_history SET status='cancelled',finished=? WHERE video_id=? AND status='running'", (time.time(), item_id))
+            event(f"检测任务 {item_id} 已取消")
+        except Exception as exc:
             logging.exception("后台任务失败")
+            event(f"后台{ '检测' if kind == 'scan' else '特征提取' }失败（{type(exc).__name__}），详情见服务日志")
             if kind == "scan":
                 with LOCK, connect() as db:
-                    db.execute("UPDATE videos SET status='failed',error=?,updated=? WHERE id=?", ("分析失败，请查看服务日志", time.time(), item_id))
+                    detail = f"分析失败（{type(exc).__name__}），请查看服务日志"
+                    db.execute("UPDATE videos SET status='failed',error=?,updated=? WHERE id=? AND status!='cancelled'", (detail, time.time(), item_id))
+                    db.execute("UPDATE scan_history SET status='failed',finished=?,error=? WHERE video_id=? AND status='running'", (time.time(), detail, item_id))
+            else:
+                with LOCK, connect() as db:
+                    db.execute("UPDATE feature_status SET status='failed',error=? WHERE segment_id=? AND revision=?", (f"提取失败（{type(exc).__name__}），请查看服务日志", *item_id))
         finally:
             WORK.task_done()
+
+
+def optional_candidates(video_id, path, config, confirmed_start, duration, seconds):
+    from src.asmr_detector import DetectionError, EndNotFound, FrameExtractor, detect_duozhi_start, detect_end
+    candidates, notices = [], []
+    check = lambda: scan_progress(video_id, seconds)
+    if config.get('audio_start_mode') == 'stereo_balance':
+        try:
+            start = detect_duozhi_start(str(path), ffmpeg(), progress=check)
+            candidates.append((start, start + 1, 'start_boundary', '声道平衡变化候选，未经校准，需人工复核'))
+        except DetectionError:
+            notices.append('声道起点未找到或解码失败')
+    ocr = config.get('ocr')
+    if isinstance(ocr, dict) and ocr.get('enabled') is True:
+        if not (ocr.get('strong_keywords') or ocr.get('weak_keywords')):
+            notices.append('OCR 未配置关键词')
+        elif confirmed_start is None or not duration:
+            notices.append('OCR 需要已确认的 ASMR 起点及可探测的时长；请标注后重新检测')
+        else:
+            class CheckedExtractor(FrameExtractor):
+                def get_frame(self, *args, **kwargs):
+                    check()
+                    return super().get_frame(*args, **kwargs)
+            extractor = CheckedExtractor(str(path), ffmpeg=ffmpeg())
+            extractor.ocr_profile = ocr
+            try:
+                end = detect_end(extractor, int(confirmed_start), duration)
+                if 0 <= end < duration:
+                    candidates.append((end, min(end + 1, duration), 'ocr_end', 'OCR 结束画面候选，未经校准，需人工复核'))
+            except EndNotFound:
+                notices.append('OCR 未发现结束画面')
+            except (DetectionError, ImportError, OSError):
+                logging.exception('OCR 候选检测失败')
+                notices.append('OCR 检测失败或依赖不可用，请查看服务日志')
+    return candidates, notices
 
 
 def scan_job(video_id):
     import numpy as np
     from src.asmr_boundary import rank_candidates
     from src.asmr_report import scan, stereo_candidates
+    scan_progress(video_id, 0)
     with LOCK, connect() as db:
         video, path = safe_video(db, video_id)
+        if video['status'] not in ('queued', 'running'):
+            return
+        if video['status'] == 'running' and db.execute("SELECT 1 FROM scan_history WHERE video_id=? AND status='running'", (video_id,)).fetchone():
+            return
+        stat = path.stat()
+        if stat.st_size != video['size'] or stat.st_mtime != video['mtime'] or time.time() - stat.st_mtime < 120:
+            raise ValueError('录播已变化或仍在写入，请重新提交')
         reference = db.execute("SELECT s.features,s.label,s.review,v.id video_id FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"],)).fetchall() if video["profile_id"] else []
         boundary_refs = db.execute("SELECT b.vector FROM boundary_samples b JOIN segments s ON s.id=b.segment_id JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.review IN ('correct','missed') ORDER BY s.id DESC LIMIT 100", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
+        profile = db.execute('SELECT config FROM profiles WHERE id=?', (video['profile_id'],)).fetchone() if video['profile_id'] else None
+        config = json.loads(profile['config']) if profile else {}
+        confirmed = db.execute("SELECT min(start) FROM segments WHERE video_id=? AND label='ASMR正式开始' AND review IN ('correct','missed')", (video_id,)).fetchone()[0]
         db.execute("UPDATE videos SET status='running',updated=? WHERE id=?", (time.time(), video_id))
-    features, impacts = scan(str(path), ffmpeg())
+        db.execute("INSERT INTO scan_history(video_id,status,started) VALUES(?,'running',?)", (video_id, time.time()))
+    from src.asmr_detector import FrameExtractor
+    duration = FrameExtractor(str(path), ffmpeg=ffmpeg()).probe_duration()
+    with LOCK, connect() as db:
+        db.execute("UPDATE videos SET duration=? WHERE id=?", (duration if duration and math.isfinite(duration) and duration > 0 else None, video_id))
+    features, impacts = scan(str(path), ffmpeg(), progress=lambda seconds: scan_progress(video_id, seconds))
+    scan_progress(video_id, len(features))
     stereo = stereo_candidates(features)
     boundary = rank_candidates(features, [json.loads(r["vector"]) for r in boundary_refs]) if boundary_refs else []
+    extra, notices = optional_candidates(video_id, path, config, confirmed, duration, len(features))
+    scan_progress(video_id, len(features))
     with LOCK, connect() as db:
+        if db.execute("SELECT status FROM videos WHERE id=?", (video_id,)).fetchone()[0] in ('cancelled', 'cancelling'):
+            raise ScanCancelled()
+        stat = path.stat()
+        if stat.st_size != video['size'] or stat.st_mtime != video['mtime']:
+            raise ValueError('分析期间录播发生变化，请重新提交')
         # Re-analysis must not erase reviewed annotations.
         db.execute("DELETE FROM segments WHERE video_id=? AND source='detector' AND review='pending'", (video_id,))
         existing = db.execute("SELECT start,end,kind FROM segments WHERE video_id=? AND source='detector'", (video_id,)).fetchall()
@@ -299,8 +452,13 @@ def scan_job(video_id):
                 continue
             suggestion = json.dumps({"nearest_label": "ASMR正式开始", "nearest_review": "人工确认样本", "distance": item["distance"], "example_count": item["example_count"]}, ensure_ascii=False)
             rows.append((video_id, start, start + 1, "start_boundary", suggestion))
+        for start, end, kind, notice in extra:
+            if not any(row['kind'] == kind and row['start'] <= end and start <= row['end'] for row in existing):
+                rows.append((video_id, start, end, kind, json.dumps({'notice': notice}, ensure_ascii=False)))
         db.executemany("INSERT INTO segments(video_id,start,end,kind,suggestion) VALUES(?,?,?,?,?)", rows)
-        db.execute("UPDATE videos SET status='done',error=NULL,updated=? WHERE id=?", (time.time(), video_id))
+        db.execute("UPDATE videos SET status='done',error=?,updated=?,progress_seconds=? WHERE id=?", ('；'.join(notices) or None, time.time(), len(features), video_id))
+        db.execute("UPDATE scan_history SET status='done',finished=?,seconds=? WHERE video_id=? AND status='running'", (time.time(), len(features), video_id))
+    event(f"检测任务 {video_id} 已完成，分析 {len(features)} 秒")
     if settings_for_video_auto():
         try:
             result = emby_chapters(video_id, write=True)
@@ -351,6 +509,7 @@ def feature_job(segment_id, revision=None):
     with LOCK, connect() as db:
         segment = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
         if not segment or segment["review_batch"] is not None or segment["review"] not in ("correct", "false_positive", "missed") or (revision is not None and revision != segment["feature_revision"]):
+            db.execute("UPDATE feature_status SET status='superseded' WHERE segment_id=? AND revision=?", (segment_id, revision))
             return
         revision = segment["feature_revision"]
         _, path = safe_video(db, segment["video_id"])
@@ -358,6 +517,8 @@ def feature_job(segment_id, revision=None):
     duration = end - start
     width = min(FEATURE_WINDOW_SECONDS, duration)
     count = min(MAX_FEATURE_WINDOWS, max(1, math.ceil(duration / FEATURE_WINDOW_SECONDS)))
+    with LOCK, connect() as db:
+        db.execute("UPDATE feature_status SET status='running',total=? WHERE segment_id=? AND revision=?", (count, segment_id, revision))
     offsets = np.linspace(0, duration - width, count)
     windows = []
     for offset in offsets:
@@ -374,7 +535,9 @@ def feature_job(segment_id, revision=None):
                 frame = np.pad(frame, ((0, 16000 - len(frame)), (0, 0)))
             vectors.append(features_for_second(frame))
         windows.append({"offset": round(float(offset), 3), "duration": round(width, 3),
-                        "features": np.mean(vectors, axis=0).tolist()})
+                         "features": np.mean(vectors, axis=0).tolist()})
+        with LOCK, connect() as db:
+            db.execute("UPDATE feature_status SET completed=? WHERE segment_id=? AND revision=?", (len(windows), segment_id, revision))
     vector = json.dumps({"version": 2, "segment_seconds": duration, "window_seconds": FEATURE_WINDOW_SECONDS,
                          "windows": windows}, allow_nan=False)
     boundary_vector = None
@@ -391,6 +554,7 @@ def feature_job(segment_id, revision=None):
         updated = db.execute("UPDATE segments SET features=? WHERE id=? AND start=? AND end=? AND review=? AND label=? AND feature_revision=?", (vector, segment_id, start, end, review, label, revision))
         if updated.rowcount and boundary_vector is not None:
             db.execute("INSERT INTO boundary_samples(segment_id,vector) VALUES(?,?) ON CONFLICT(segment_id) DO UPDATE SET vector=excluded.vector", (segment_id, boundary_vector))
+        db.execute("UPDATE feature_status SET status=? WHERE segment_id=? AND revision=?", ('done' if updated.rowcount else 'superseded', segment_id, revision))
 
 
 def scheduler():
@@ -434,8 +598,10 @@ def backup_bytes():
 def restore(blob):
     with LOCK:
         with connect() as db:
-            if db.execute("SELECT 1 FROM videos WHERE status IN ('queued','running') LIMIT 1").fetchone():
+            if db.execute("SELECT 1 FROM videos WHERE status IN ('queued','running','paused','cancelling') LIMIT 1").fetchone():
                 raise ValueError("请等待检测任务结束再恢复")
+            if db.execute("SELECT 1 FROM feature_status WHERE status IN ('queued','running') LIMIT 1").fetchone():
+                raise ValueError("请等待特征提取结束再恢复")
         with zipfile.ZipFile(io.BytesIO(blob)) as archive:
             names = set(archive.namelist())
             valid_names = ({"review.db", "manifest.json"}, {"review.db", "manifest.json", "settings.json"})
@@ -469,6 +635,9 @@ def restore(blob):
             with sqlite3.connect(tempname) as source, connect() as dest:
                 source.backup(dest)
                 migrate_schema(dest)
+                dest.execute("UPDATE videos SET status='failed',error='备份中的任务未恢复，请手动重新提交' WHERE status IN ('queued','running','paused','cancelling')")
+                dest.execute("UPDATE scan_history SET status='interrupted',finished=? WHERE status='running'", (time.time(),))
+                dest.execute("UPDATE feature_status SET status='failed',error='备份中的任务未恢复，请重新保存标注' WHERE status IN ('queued','running')")
                 if restored_config is None:
                     legacy = {r["key"]: r["value"] for r in dest.execute("SELECT key,value FROM settings")}
                     restored_config = {**previous_config, **legacy}
@@ -500,6 +669,55 @@ def upload_webdav(blob):
         if response.status not in (200, 201, 204):
             raise ValueError("WebDAV 上传失败")
     return name
+
+
+def webdav_request(method, name=None):
+    with LOCK, connect() as db:
+        config = settings(db)
+        secrets = read_json(secret_file())
+    url = config['webdav_url']
+    validate_url(url, ('https',))
+    if not url:
+        raise ValueError('请配置 HTTPS WebDAV 目录')
+    if name is not None and not re.fullmatch(r'asmr-backup-\d{8}-\d{6}\.zip', name):
+        raise ValueError('备份文件名无效')
+    target = url.rstrip('/') + '/' + (name or '')
+    headers = {'Depth': '1'} if method == 'PROPFIND' else {}
+    request = urllib.request.Request(target, method=method, headers=headers)
+    username, password = config['webdav_user'], secrets.get('webdav_password', os.getenv('ASMR_WEBDAV_PASSWORD', ''))
+    if username or password:
+        request.add_header('Authorization', 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode())
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+        limit = 1024 * 1024 if method == 'PROPFIND' else MAX_BODY
+        content = response.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError('WebDAV 响应过大')
+    return content
+
+
+def list_webdav():
+    raw = webdav_request('PROPFIND')
+    text = raw.decode('utf-8-sig')
+    if '<!DOCTYPE' in text.upper() or '<!ENTITY' in text.upper():
+        raise ValueError('WebDAV 列表格式无效')
+    root = ET.fromstring(text)
+    with LOCK, connect() as db:
+        base = urllib.parse.urlsplit(settings(db)['webdav_url'])
+    base_path = urllib.parse.unquote(base.path).rstrip('/') + '/'
+    names = set()
+    for item in root.findall('{DAV:}response'):
+        href = item.findtext('{DAV:}href')
+        if not href:
+            continue
+        parsed = urllib.parse.urlsplit(urllib.parse.urljoin(base.geturl().rstrip('/') + '/', href))
+        if (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc) or parsed.query or parsed.fragment:
+            continue
+        path = urllib.parse.unquote(parsed.path)
+        if path.startswith(base_path):
+            name = path[len(base_path):]
+            if re.fullmatch(r'asmr-backup-\d{8}-\d{6}\.zip', name):
+                names.add(name)
+    return sorted(names, reverse=True)[:1000]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -562,15 +780,20 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/backup":
                 self.send_data(200, backup_bytes(), "application/zip", {"Content-Disposition": 'attachment; filename="asmr-backup.zip"'})
                 return
+            if url.path == "/api/webdav-list":
+                self.send_data(200, {"backups": list_webdav()})
+                return
             query = urllib.parse.parse_qs(url.query)
             with LOCK, connect() as db:
                 if url.path == "/api/state":
                     secrets = read_json(secret_file())
                     result = {"settings": settings(db), "secret_status": {"webdav_password": bool(secrets.get("webdav_password") or os.getenv("ASMR_WEBDAV_PASSWORD")), "emby_token": bool(secrets.get("emby_token") or os.getenv("EMBY_TOKEN"))}, "profiles": [dict(r) for r in db.execute("SELECT p.*, (SELECT count(*) FROM videos v JOIN segments s ON s.video_id=v.id WHERE v.profile_id=p.id AND (s.features IS NOT NULL OR EXISTS (SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id))) samples FROM profiles p ORDER BY p.id")],
-                              "videos": [dict(r) for r in db.execute("SELECT v.id,v.path,v.status,v.error,v.updated,p.name profile,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review='pending') pending_count,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review!='pending') reviewed_count FROM videos v LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY v.updated DESC")],
+                              "videos": [dict(r) for r in db.execute("SELECT v.id,v.path,v.status,v.error,v.updated,v.progress_seconds,v.duration,v.queue_order,p.name profile,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review='pending') pending_count,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review!='pending') reviewed_count FROM videos v LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY v.updated DESC")],
                               "segments": [dict(r) for r in db.execute("SELECT s.id,s.video_id,s.start,s.end,s.kind,s.review,s.label,s.note,s.source,s.suggestion,CASE WHEN s.features IS NULL THEN 0 ELSE 1 END has_features,v.path,p.name profile FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY CASE s.review WHEN 'pending' THEN 0 ELSE 1 END,CASE s.kind WHEN 'start_boundary' THEN 0 ELSE 1 END,s.id LIMIT 500")],
                               "auto_emby": "实验性自动写入已开启" if settings(db)['emby_auto'] else "自动写入已关闭",
-                              "emby_results": [dict(r) for r in db.execute('SELECT video_id,message,updated FROM emby_results ORDER BY updated DESC LIMIT 100')]}
+                              "emby_results": [dict(r) for r in db.execute('SELECT video_id,message,updated FROM emby_results ORDER BY updated DESC LIMIT 100')],
+                              "history": [dict(r) for r in db.execute('SELECT h.*,v.path FROM scan_history h JOIN videos v ON v.id=h.video_id ORDER BY h.id DESC LIMIT 100')],
+                              "features": [dict(r) for r in db.execute('SELECT f.*,v.path FROM feature_status f JOIN segments s ON s.id=f.segment_id JOIN videos v ON v.id=s.video_id ORDER BY f.rowid DESC LIMIT 100')], "events": list(EVENTS), "logs": list(SERVICE_LOGS)}
                     self.send_data(200, result)
                     return
                 if url.path == "/api/segments":
@@ -631,7 +854,7 @@ class Handler(BaseHTTPRequestHandler):
             cmd = [ffmpeg(), "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path), "-t", str(duration), "-map", "0:a:0", "-ac", "2", "-ar", "16000", "-f", "wav", "-"]
             output = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=60).stdout
             self.send_data(200, output, "audio/wav")
-        except (ValueError, KeyError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError, sqlite3.Error, ET.ParseError) as exc:
             logging.warning("GET failed: %s", type(exc).__name__)
             self.send_data(400, {"error": "请求失败，请检查设置或服务日志"})
 
@@ -654,6 +877,15 @@ class Handler(BaseHTTPRequestHandler):
                 name = upload_webdav(backup_bytes())
                 self.send_data(200, {"ok": True, "name": name})
                 return
+            if self.path == "/api/webdav-restore":
+                restore(webdav_request('GET', data['name']))
+                event('已从 WebDAV 恢复备份，监测和自动写入已关闭')
+                self.send_data(200, {"ok": True})
+                return
+            if self.path == "/api/task-order":
+                reorder_scan(int(data['id']), data['direction'])
+                self.send_data(200, {"ok": True})
+                return
             if self.path == "/api/scan":
                 with LOCK, connect() as db:
                     root = settings(db)["watch_dir"]
@@ -662,6 +894,28 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("文件无效")
                 video_id = enqueue(Path(root) / relative, force=True)
                 self.send_data(200, {"id": video_id})
+                return
+            if self.path == "/api/task-retry":
+                with LOCK, connect() as db:
+                    row, path = safe_video(db, int(data['id']))
+                    if row['status'] not in ('failed', 'cancelled'):
+                        raise ValueError('只有失败或已取消任务可以重试')
+                    video_id = enqueue(path, force=True)
+                self.send_data(200, {"id": video_id})
+                return
+            if self.path == "/api/task-control":
+                video_id, command = int(data['id']), data['command']
+                with LOCK, connect() as db:
+                    row, path = safe_video(db, video_id)
+                    if command == 'pause' and row['status'] in ('queued', 'running'):
+                        db.execute("UPDATE videos SET status='paused' WHERE id=?", (video_id,))
+                    elif command == 'resume' and row['status'] == 'paused':
+                        db.execute("UPDATE videos SET status='running' WHERE id=?", (video_id,))
+                    elif command == 'cancel' and row['status'] in ('queued', 'running', 'paused'):
+                        db.execute("UPDATE videos SET status='cancelling',updated=? WHERE id=?", (time.time(), video_id))
+                    else:
+                        raise ValueError('任务状态已变化')
+                self.send_data(200, {"ok": True})
                 return
             if self.path in ("/api/emby-preview", "/api/emby-write"):
                 result = emby_chapters(int(data['video_id']), write=self.path == '/api/emby-write')
@@ -713,6 +967,15 @@ class Handler(BaseHTTPRequestHandler):
                     config = data.get("config", {})
                     if not platform or not name or len(platform) > 100 or len(name) > 100 or not isinstance(config, dict):
                         raise ValueError("主播配置无效")
+                    if config.get('audio_start_mode') not in (None, '', 'stereo_balance'):
+                        raise ValueError('起点策略无效')
+                    ocr = config.get('ocr', {})
+                    if not isinstance(ocr, dict) or not isinstance(ocr.get('enabled', False), bool):
+                        raise ValueError('OCR 配置无效')
+                    for key in ('strong_keywords', 'weak_keywords'):
+                        words = ocr.get(key, [])
+                        if not isinstance(words, list) or len(words) > 100 or any(not isinstance(word, str) or not word.strip() or len(word) > 100 for word in words):
+                            raise ValueError('OCR 关键词无效')
                     db.execute("INSERT INTO profiles(platform,name,config) VALUES(?,?,?) ON CONFLICT(platform,name) DO UPDATE SET config=excluded.config", (platform, name, json.dumps(config, ensure_ascii=False)))
                 elif self.path == "/api/segment":
                     start, end = float(data["start"]), float(data["end"])
@@ -732,6 +995,7 @@ class Handler(BaseHTTPRequestHandler):
                         segment_id = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,note,source) VALUES(?,?,?,'manual',?,?,?,'manual')", (video_id, start, end, review, label, note)).lastrowid
                     if review != "uncertain":
                         feature_id = (segment_id, db.execute("SELECT feature_revision FROM segments WHERE id=?", (segment_id,)).fetchone()[0])
+                        db.execute("INSERT INTO feature_status(segment_id,revision,status) VALUES(?,?,'queued') ON CONFLICT(segment_id) DO UPDATE SET revision=excluded.revision,status='queued',completed=0,total=0,error=NULL", feature_id)
                 elif self.path == "/api/review-batch":
                     video_id, expected = int(data["video_id"]), int(data["count"])
                     db.execute("BEGIN IMMEDIATE")
@@ -776,6 +1040,7 @@ def main():
     if len(password) < 16 or not password.isascii() or ":" in password:
         parser.error("ASMR_WEB_PASSWORD 必须是至少 16 位 ASCII 字符，且不能包含冒号")
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger().addHandler(WebLogHandler())
     init()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     server.password = password
