@@ -35,21 +35,27 @@ const settingsCard=$('settings-save').parentElement;
 const extra=document.createElement('div');
 const subdirectoriesLabel=document.createElement('label'), subdirectories=document.createElement('input');
 subdirectories.id='scan-subdirectories';subdirectories.type='checkbox';subdirectoriesLabel.append(subdirectories,' 扫描子文件夹');extra.append(subdirectoriesLabel);
-settingsCard.querySelector('p').textContent='最多遍历 500 个目录、2000 个文件；最近 120 秒有修改的文件暂不分析。默认单任务串行；未校准的候选不会写入 Emby。';
+settingsCard.querySelector('p').textContent='最多遍历 500 个目录、2000 个文件；最近 120 秒有修改的文件暂不分析。自动写入为实验性功能，距离不是准确率，写入会替换该录播全部 Emby 章节。';
 function settingsField(id, title, type='text', placeholder='') {const l=document.createElement('label');l.textContent=title;const input=document.createElement('input');input.id=id;input.type=type;input.placeholder=placeholder;l.append(input);extra.append(l);}
 settingsField('temp-dir','录制临时目录（可选）');
 settingsField('ffmpeg','FFmpeg 路径（留空使用内置）');
 settingsField('webdav-url','WebDAV HTTPS 目录地址');
 settingsField('webdav-user','WebDAV 用户名');
 settingsField('webdav-password','WebDAV 密码（留空保留已有值）','password');
-settingsField('emby-url','Emby 地址（当前仅保存，不自动写入）');
-settingsField('emby-db','Emby 数据库路径（当前仅保存）');
+settingsField('emby-url','Emby 地址（用于刷新）');
+settingsField('emby-db','Emby 数据库路径');
 settingsField('emby-token','Emby Token（留空保留已有值）','password');
+settingsField('emby-threshold','实验性样本距离上限（越小越严格，非准确率）','number');
+extra.querySelector('#emby-threshold').min='0';extra.querySelector('#emby-threshold').max='100';extra.querySelector('#emby-threshold').step='0.1';
+const autoLabel=document.createElement('label'), autoInput=document.createElement('input');autoInput.type='checkbox';autoInput.id='emby-auto';autoLabel.append(autoInput,' 扫描后自动替换 Emby 章节（实验性）');extra.append(autoLabel);
 settingsCard.insertBefore(extra,$('settings-save'));
 const secretNote=document.createElement('p');secretNote.className='muted';secretNote.textContent='凭据以本地文件权限 0600 保存，不包含在备份中；请只通过可信加密网络访问此页面。';settingsCard.append(secretNote);
 const text = (el, value) => { el.textContent = value == null ? '' : String(value); };
 const timelineCard=document.createElement('div'), timelineTitle=document.createElement('h3'), timelineNote=document.createElement('p'), timeline=document.createElement('div'), timelineExport=document.createElement('a');
 timelineCard.className='card';timelineTitle.textContent='节目时间线';timelineNote.className='muted';timeline.className='timeline';timelineExport.className='button';timelineExport.textContent='导出当前录播标注';timelineCard.append(timelineTitle,timelineNote,timeline,timelineExport);document.querySelector('#review .columns').before(timelineCard);
+const previewButton=document.createElement('button'), writeButton=document.createElement('button'), chapterPreview=document.createElement('pre');previewButton.textContent='预览 Emby 章节';writeButton.textContent='写入 Emby';timelineCard.append(previewButton,writeButton,chapterPreview);
+previewButton.onclick=()=>action(async()=>{if(!videoId)throw Error('请先选择录播');const result=await api('/api/emby-preview',{video_id:videoId});chapterPreview.textContent=JSON.stringify(result,null,2)});
+writeButton.onclick=()=>action(async()=>{if(!videoId)throw Error('请先选择录播');if(!confirm('将替换该录播的全部 Emby 章节且不备份，是否继续？'))return;const result=await api('/api/emby-write',{video_id:videoId});chapterPreview.textContent=JSON.stringify(result,null,2);notify(result.refresh)});
 let timelineRequest=0;
 function renderTimeline(segments, truncated){
   timeline.replaceChildren();
@@ -104,11 +110,13 @@ function render() {
   text($('pending'),state.videos.reduce((n,v)=>n+v.pending_count,0));text($('reviewed'),state.videos.reduce((n,v)=>n+v.reviewed_count,0));text($('total'),state.videos.length);
   if(!state.videos.some(v=>v.id===videoId))videoId=state.videos[0]?.id || null;
   bulkButton.disabled=!(state.videos.find(v=>v.id===videoId)?.pending_count);undoButton.disabled=!localStorage.getItem('review-batch-'+videoId);
+  chapterPreview.textContent=state.emby_results?.find(r=>r.video_id===videoId)?.message || '尚无写入记录';
   $('recordings').replaceChildren();state.videos.forEach(v=>{const b=document.createElement('button'), name=document.createElement('strong'), meta=document.createElement('span');b.className='item'+(v.id===videoId?' active':'');text(name,filename(v.path));text(meta,`${v.profile || '未匹配主播'} · 待复核 ${v.pending_count} · 已复核 ${v.reviewed_count}`);b.append(name,meta);b.onclick=()=>action(async()=>{videoId=v.id;localStorage.setItem('review-video',String(videoId));selected=null;page=0;render();await loadSegments()});$('recordings').append(b)});
   $('profile-list').replaceChildren(); state.profiles.forEach(p=>{const row=document.createElement('div');row.className='row';const label=document.createElement('span');text(label,`${p.platform} / ${p.name} · ${p.samples} 条特征样本`);const view=document.createElement('button');text(view,'查看样本');view.onclick=()=>action(async()=>{sampleProfile=p;samplePage=0;await loadSamples()});const edit=document.createElement('button');text(edit,'编辑');edit.onclick=()=>{let c={};try{c=JSON.parse(p.config)}catch{};$('platform').value=p.platform;$('profile-name').value=p.name;$('ocr-strong').value=(c.ocr?.strong_keywords||[]).join(',');$('ocr-weak').value=(c.ocr?.weak_keywords||[]).join(',');$('audio-mode').value=c.audio_start_mode||''};row.append(label,' ',view,' ',edit);$('profile-list').append(row)});
   $('videos').replaceChildren(); $('manual-video').replaceChildren(); state.videos.forEach(v=>{const row=document.createElement('div');row.className='row';text(row,`${filename(v.path)} · ${v.status}${v.error?' · '+v.error:''}`);$('videos').append(row);option($('manual-video'),v.id,filename(v.path))});$('manual-video').value=String(videoId || '');
   $('watch-dir').value=state.settings.watch_dir;$('mode').value=state.settings.mode;$('schedule').value=state.settings.schedule;$('scan-subdirectories').checked=state.settings.scan_subdirectories;
   $('temp-dir').value=state.settings.temp_dir;$('ffmpeg').value=state.settings.ffmpeg;$('webdav-url').value=state.settings.webdav_url;$('webdav-user').value=state.settings.webdav_user;$('emby-url').value=state.settings.emby_url;$('emby-db').value=state.settings.emby_db;
+  $('emby-auto').checked=state.settings.emby_auto;$('emby-threshold').value=state.settings.emby_threshold;document.querySelector('header .pill').textContent=state.auto_emby;
   $('webdav-password').placeholder=state.secret_status.webdav_password?'已配置；留空保留':'尚未配置';$('emby-token').placeholder=state.secret_status.emby_token?'已配置；留空保留':'尚未配置';
 }
 async function refresh(restore=false){state=await api('/api/state');render();await loadSegments(restore)}
@@ -145,7 +153,7 @@ function loopRange(){if(!selected || !Number.isFinite($('audio').duration))throw
 $('loop').onchange=()=>{if($('loop').checked)try{loopRange()}catch(e){$('loop').checked=false;notify(e.message)}};
 $('audio').addEventListener('timeupdate',()=>{if(!selected || !$('loop').checked)return;try{const {start,end}=loopRange(),a=$('audio');if(a.currentTime>=end || a.currentTime<start)a.currentTime=start}catch(e){$('loop').checked=false;notify(e.message)}});
 document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.repeat||$('evidence-dialog').open||!$('review').classList.contains('active')||e.target.closest('input,textarea,select,audio'))return;if(e.code==='Space'){if(e.target.closest('button,summary'))return;e.preventDefault();const a=$('audio');if(selected){if(a.paused)a.play().catch(()=>{});else a.pause()}}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();document.querySelector(`[data-seek="${e.key==='ArrowLeft'?'-5':'5'}"]`).click()}else if(['1','2','3'].includes(e.key)){e.preventDefault();document.querySelectorAll('.mark')[Number(e.key)-1].click()}});
-$('settings-save').onclick=()=>action(async()=>{await api('/api/settings',{watch_dir:$('watch-dir').value,mode:$('mode').value,schedule:$('schedule').value,scan_subdirectories:$('scan-subdirectories').checked,temp_dir:$('temp-dir').value,ffmpeg:$('ffmpeg').value,webdav_url:$('webdav-url').value,webdav_user:$('webdav-user').value,webdav_password:$('webdav-password').value,emby_url:$('emby-url').value,emby_db:$('emby-db').value,emby_token:$('emby-token').value});$('webdav-password').value='';$('emby-token').value='';notify('设置已保存');await refresh()});
+$('settings-save').onclick=()=>action(async()=>{await api('/api/settings',{watch_dir:$('watch-dir').value,mode:$('mode').value,schedule:$('schedule').value,scan_subdirectories:$('scan-subdirectories').checked,temp_dir:$('temp-dir').value,ffmpeg:$('ffmpeg').value,webdav_url:$('webdav-url').value,webdav_user:$('webdav-user').value,webdav_password:$('webdav-password').value,emby_url:$('emby-url').value,emby_db:$('emby-db').value,emby_token:$('emby-token').value,emby_auto:$('emby-auto').checked,emby_threshold:$('emby-threshold').value});$('webdav-password').value='';$('emby-token').value='';notify('设置已保存');await refresh()});
 $('profile-save').onclick=()=>action(async()=>{const split=x=>x.split(',').map(s=>s.trim()).filter(Boolean);await api('/api/profile',{platform:$('platform').value,name:$('profile-name').value,config:{audio_start_mode:$('audio-mode').value||null,ocr:{strong_keywords:split($('ocr-strong').value),weak_keywords:split($('ocr-weak').value)}}});notify('配置已保存');await refresh()});
 let filesRequest=0;
 $('refresh-files').onclick=()=>action(async()=>{const token=++filesRequest, files=await api('/api/files');if(token!==filesRequest)return;$('files').replaceChildren();files.forEach(f=>option($('files'),f,f))});

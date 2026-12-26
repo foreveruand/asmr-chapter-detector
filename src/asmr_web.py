@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small authenticated local-network review service; no automatic Emby writes."""
+"""Small authenticated local-network review and Emby chapter service."""
 from __future__ import annotations
 
 import argparse
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY,platform TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS videos(id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE,profile_id INTEGER,status TEXT NOT NULL DEFAULT 'queued',size INTEGER NOT NULL,mtime REAL NOT NULL,error TEXT,updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS segments(id INTEGER PRIMARY KEY,video_id INTEGER NOT NULL,start REAL NOT NULL,end REAL NOT NULL,kind TEXT NOT NULL,review TEXT NOT NULL DEFAULT 'pending',label TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT 'detector',features TEXT,suggestion TEXT NOT NULL DEFAULT '',feature_revision INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(video_id) REFERENCES videos(id));
 CREATE TABLE IF NOT EXISTS boundary_samples(segment_id INTEGER PRIMARY KEY, vector TEXT NOT NULL, FOREIGN KEY(segment_id) REFERENCES segments(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS emby_results(video_id INTEGER PRIMARY KEY, message TEXT NOT NULL, updated REAL NOT NULL);
 """
 
 
@@ -118,7 +119,9 @@ def settings(db):
             "webdav_url": data.get("webdav_url", os.getenv("ASMR_WEBDAV_URL", "")),
             "webdav_user": data.get("webdav_user", os.getenv("ASMR_WEBDAV_USER", "")),
             "emby_url": data.get("emby_url", os.getenv("EMBY_URL", "")),
-            "emby_db": data.get("emby_db", os.getenv("EMBY_DB", ""))}
+            "emby_db": data.get("emby_db", os.getenv("EMBY_DB", "")),
+            "emby_auto": data.get("emby_auto", False),
+            "emby_threshold": data.get("emby_threshold", 2.0)}
 
 
 def media_files(root, scan_subdirectories=False):
@@ -238,7 +241,7 @@ def scan_job(video_id):
     from src.asmr_report import scan, stereo_candidates
     with LOCK, connect() as db:
         video, path = safe_video(db, video_id)
-        reference = db.execute("SELECT s.features,s.label,s.review FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"],)).fetchall() if video["profile_id"] else []
+        reference = db.execute("SELECT s.features,s.label,s.review,v.id video_id FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"],)).fetchall() if video["profile_id"] else []
         boundary_refs = db.execute("SELECT b.vector FROM boundary_samples b JOIN segments s ON s.id=b.segment_id JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.review IN ('correct','missed') ORDER BY s.id DESC LIMIT 100", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
         db.execute("UPDATE videos SET status='running',updated=? WHERE id=?", (time.time(), video_id))
     features, impacts = scan(str(path), ffmpeg())
@@ -280,7 +283,15 @@ def scan_job(video_id):
                     if indices:
                         index = min(indices, key=lambda i: dist[i])
                         matches[category] = {"label": reference_owners[index]["label"], "distance": round(float(dist[index]), 3)}
-                suggestion = json.dumps({"nearest_label": reference_owners[best]["label"], "nearest_review": reference_owners[best]["review"], "distance": round(float(dist[best]), 3), "matches": matches}, ensure_ascii=False)
+                cross = {}
+                for category, reviews in (("positive", ("correct", "missed")), ("negative", ("false_positive",))):
+                    indices = [i for i, owner in enumerate(reference_owners) if owner['video_id'] != video_id and owner['review'] in reviews and owner['label']]
+                    if category == 'negative' and 'positive' in cross:
+                        indices = [i for i in indices if reference_owners[i]['label'] == cross['positive']['label']]
+                    if indices:
+                        index = min(indices, key=lambda i: dist[i])
+                        cross[category] = {"label": reference_owners[index]["label"], "distance": float(dist[index])}
+                suggestion = json.dumps({"nearest_label": reference_owners[best]["label"], "nearest_review": reference_owners[best]["review"], "distance": round(float(dist[best]), 3), "matches": matches, "cross_matches": cross}, ensure_ascii=False)
             rows.append((video_id, start, end, kind, suggestion))
         for item in boundary:
             start = item["seconds"]
@@ -290,6 +301,47 @@ def scan_job(video_id):
             rows.append((video_id, start, start + 1, "start_boundary", suggestion))
         db.executemany("INSERT INTO segments(video_id,start,end,kind,suggestion) VALUES(?,?,?,?,?)", rows)
         db.execute("UPDATE videos SET status='done',error=NULL,updated=? WHERE id=?", (time.time(), video_id))
+    if settings_for_video_auto():
+        try:
+            result = emby_chapters(video_id, write=True)
+            logging.info("Emby 自动写入完成：%d 个章节；%s", len(result['chapters']), result.get('refresh', ''))
+        except Exception:
+            logging.exception("Emby 自动写入失败，识别结果已保留")
+            with LOCK, connect() as db:
+                db.execute("INSERT OR REPLACE INTO emby_results VALUES(?,?,?)", (video_id, '自动写入失败，请预览并检查配置或服务日志', time.time()))
+
+
+def settings_for_video_auto():
+    with LOCK, connect() as db:
+        return settings(db)['emby_auto']
+
+
+def emby_chapters(video_id, write=False):
+    from src.asmr_detector import FrameExtractor, refresh_emby_item
+    from src.asmr_web_emby import chapter_candidates, write_chapters
+    with LOCK, connect() as db:
+        video, path = safe_video(db, video_id)
+        config = settings(db)
+        if video['status'] != 'done':
+            raise ValueError('录播尚未完成分析')
+        stat = path.stat()
+        if stat.st_size != video['size'] or stat.st_mtime != video['mtime'] or time.time() - stat.st_mtime < 120:
+            raise ValueError('录播已变化或仍在写入，请重新分析')
+        rows = [dict(r) for r in db.execute('SELECT id,start,label,review,suggestion FROM segments WHERE video_id=?', (video_id,))]
+        duration = FrameExtractor(str(path), ffmpeg=ffmpeg()).probe_duration()
+        if not duration or not math.isfinite(duration) or duration <= 0:
+            raise ValueError('无法确定录播时长')
+        result = chapter_candidates(rows, config['emby_threshold'], duration)
+        if write:
+            item_id = write_chapters(config['emby_db'], str(path), result['chapters'])
+            secrets = read_json(secret_file())
+            token = secrets.get('emby_token') or os.getenv('EMBY_TOKEN', '')
+            if config['emby_url'] and token:
+                result['refresh'] = '刷新成功' if refresh_emby_item(item_id, config['emby_url'], token) else '数据库已写入，但 Emby 刷新失败'
+            else:
+                result['refresh'] = '数据库已写入，未配置 Emby 地址或 Token，未刷新'
+            db.execute('INSERT OR REPLACE INTO emby_results VALUES(?,?,?)', (video_id, f"已写入 {len(result['chapters'])} 个章节；{result['refresh']}", time.time()))
+        return result
 
 
 def feature_job(segment_id, revision=None):
@@ -393,10 +445,10 @@ def restore(blob):
             if version not in (1, 2) or (version == 2 and "settings.json" not in names):
                 raise ValueError("备份版本不支持")
             restored_config = json.loads(archive.read("settings.json")) if version == 2 else None
-            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or (not isinstance(v, bool) if k == "scan_subdirectories" else not isinstance(v, str)) for k, v in restored_config.items())):
+            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or (not isinstance(v, bool) if k in ("scan_subdirectories", "emby_auto") else not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= 100) if k == "emby_threshold" else not isinstance(v, str)) for k, v in restored_config.items())):
                 raise ValueError("备份配置无效")
             if restored_config is not None:
-                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db", "scan_subdirectories"}
+                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db", "scan_subdirectories", "emby_auto", "emby_threshold"}
                 if set(restored_config) - allowed:
                     raise ValueError("备份配置包含未知项目")
                 validate_url(restored_config.get("webdav_url", ""), ("https",))
@@ -423,6 +475,7 @@ def restore(blob):
             private_json(DATA / "before-restore-settings.json", previous_config)
             # A restored schedule must not start processing unexpectedly.
             restored_config["mode"] = "manual"
+            restored_config["emby_auto"] = False
             private_json(config_file(), restored_config)
         finally:
             os.unlink(tempname)
@@ -516,7 +569,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = {"settings": settings(db), "secret_status": {"webdav_password": bool(secrets.get("webdav_password") or os.getenv("ASMR_WEBDAV_PASSWORD")), "emby_token": bool(secrets.get("emby_token") or os.getenv("EMBY_TOKEN"))}, "profiles": [dict(r) for r in db.execute("SELECT p.*, (SELECT count(*) FROM videos v JOIN segments s ON s.video_id=v.id WHERE v.profile_id=p.id AND (s.features IS NOT NULL OR EXISTS (SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id))) samples FROM profiles p ORDER BY p.id")],
                               "videos": [dict(r) for r in db.execute("SELECT v.id,v.path,v.status,v.error,v.updated,p.name profile,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review='pending') pending_count,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review!='pending') reviewed_count FROM videos v LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY v.updated DESC")],
                               "segments": [dict(r) for r in db.execute("SELECT s.id,s.video_id,s.start,s.end,s.kind,s.review,s.label,s.note,s.source,s.suggestion,CASE WHEN s.features IS NULL THEN 0 ELSE 1 END has_features,v.path,p.name profile FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY CASE s.review WHEN 'pending' THEN 0 ELSE 1 END,CASE s.kind WHEN 'start_boundary' THEN 0 ELSE 1 END,s.id LIMIT 500")],
-                              "auto_emby": "未校准：自动写入暂停"}
+                              "auto_emby": "实验性自动写入已开启" if settings(db)['emby_auto'] else "自动写入已关闭",
+                              "emby_results": [dict(r) for r in db.execute('SELECT video_id,message,updated FROM emby_results ORDER BY updated DESC LIMIT 100')]}
                     self.send_data(200, result)
                     return
                 if url.path == "/api/segments":
@@ -609,6 +663,10 @@ class Handler(BaseHTTPRequestHandler):
                 video_id = enqueue(Path(root) / relative, force=True)
                 self.send_data(200, {"id": video_id})
                 return
+            if self.path in ("/api/emby-preview", "/api/emby-write"):
+                result = emby_chapters(int(data['video_id']), write=self.path == '/api/emby-write')
+                self.send_data(200, result)
+                return
             feature_id = None
             response = {"ok": True}
             with LOCK, connect() as db:
@@ -620,6 +678,15 @@ class Handler(BaseHTTPRequestHandler):
                     if root and not Path(root).is_dir():
                         raise ValueError("录播目录不存在")
                     config = settings(db)
+                    if 'emby_auto' in data:
+                        if not isinstance(data['emby_auto'], bool):
+                            raise ValueError('自动写入设置无效')
+                        config['emby_auto'] = data['emby_auto']
+                    if 'emby_threshold' in data:
+                        threshold = float(data['emby_threshold'])
+                        if not math.isfinite(threshold) or not 0 <= threshold <= 100:
+                            raise ValueError('样本距离门槛无效')
+                        config['emby_threshold'] = threshold
                     if "scan_subdirectories" in data:
                         if not isinstance(data["scan_subdirectories"], bool):
                             raise ValueError("子目录扫描设置无效")
@@ -714,7 +781,7 @@ def main():
     server.password = password
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
-    logging.info("复核服务已启动；当前算法未校准，自动写入 Emby 已停用")
+    logging.info("复核服务已启动；实验性 Emby 写入可在设置中启用")
     server.serve_forever()
 
 
