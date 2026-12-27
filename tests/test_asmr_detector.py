@@ -431,7 +431,7 @@ class DetectorTests(unittest.TestCase):
         )
         return db_path, conn
 
-    def test_update_emby_chapters_preserves_foreign_and_conflicts(self):
+    def test_update_emby_chapters_replaces_foreign_and_conflicts(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path, conn = self._create_emby_db(tmp)
             u = uuid.UUID(int=1)
@@ -491,13 +491,13 @@ class DetectorTests(unittest.TestCase):
                 [(r[0], r[1]) for r in rows],
                 [
                     (0, "开播闲聊"),
-                    (10 * detector.TICKS_PER_SECOND, "用户自定义"),
+                    (10 * detector.TICKS_PER_SECOND, "ASMR"),
                     (20 * detector.TICKS_PER_SECOND, "ASMR"),
                     (30 * detector.TICKS_PER_SECOND, "结语 / 录播"),
                 ],
             )
-            self.assertEqual(rows[1][2:], ("/custom.jpg", 222, 1))
-            self.assertEqual(rows[2][2:], ("/custom/asr.jpg", 222, 0))
+            self.assertEqual(rows[1][2:], (None, None, 0))
+            self.assertEqual(rows[2][2:], (None, None, 0))
 
     def test_update_replaces_default_chapters_including_conflicting_start(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -518,7 +518,6 @@ class DetectorTests(unittest.TestCase):
             rows = conn.execute("SELECT StartPositionTicks, Name FROM Chapters3 ORDER BY ChapterIndex").fetchall()
             conn.close()
             self.assertEqual(rows, [(180 * detector.TICKS_PER_SECOND, "ASMR"),
-                                    (400 * detector.TICKS_PER_SECOND, "用户自定义"),
                                     (600 * detector.TICKS_PER_SECOND, "结语 / 录播")])
 
     def test_update_emby_chapters_rolls_back_on_write_failure(self):

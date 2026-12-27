@@ -809,6 +809,8 @@ def extract_chapter_thumbnail(
         video_path,
         "-frames:v",
         "1",
+        "-vf",
+        "scale=-2:320",
         "-q:v",
         "2",
         str(target_path),
@@ -1248,9 +1250,7 @@ def update_emby_chapters(
 ) -> object:
     """更新 Emby 的 Chapters3 章节数据，生成缩略图，并返回 ItemId。
 
-    替换 Emby 三分钟默认编号章节及能够确认由本工具写入的章节，其余章节保留
-    （含 MarkerType）；同一时间点冲突时跳过新章节。数据库写入在单个事务中
-    完成，失败时回滚，且不会删除已有章节缩略图文件。
+    替换该媒体条目的全部原有章节；数据库写入在单个事务中完成，失败时回滚。
     """
     if not os.path.exists(db_path):
         raise EmbyError(f"Emby 数据库不存在：{db_path}")
@@ -1290,31 +1290,15 @@ def update_emby_chapters(
             except Exception as exc:
                 LOGGER.warning("解析 Emby 元数据缩略图路径失败：%s", exc)
 
-        existing_rows = conn.execute(
-            "SELECT StartPositionTicks, Name, ImagePath, ImageDateModified, MarkerType "
-            "FROM Chapters3 WHERE ItemId = ? ORDER BY ChapterIndex",
-            (item_id,),
-        ).fetchall()
-        preserved_ticks = {
-            int(row[0])
-            for row in existing_rows
-            if not is_tool_managed_chapter(
-                row[0],
-                row[1],
-                row[2],
-                row[4],
-                managed_image_dir=db_chap_prefix,
-            )
-        }
         now_ts = int(time.time())
         new_rows = []
         prepared_ticks: set[int] = set()
         LOGGER.info("准备章节与缩略图（共 %d 个章节）：", len(plan))
         for sec, name in plan:
             ticks = sec * TICKS_PER_SECOND
-            if ticks in preserved_ticks or ticks in prepared_ticks:
+            if ticks in prepared_ticks:
                 LOGGER.warning(
-                    "时间点 %s 已有非本工具/归属不确定章节或重复章节，保留原章节并跳过：%s",
+                    "时间点 %s 重复，跳过：%s",
                     format_hms(ticks / TICKS_PER_SECOND),
                     name,
                 )
@@ -1333,37 +1317,15 @@ def update_emby_chapters(
 
         conn.execute("BEGIN IMMEDIATE")
         try:
-            # 在写事务内重新读取，避免覆盖并发用户的章节修改。
-            existing_rows = conn.execute(
-                "SELECT StartPositionTicks, Name, ImagePath, ImageDateModified, MarkerType "
-                "FROM Chapters3 WHERE ItemId = ? ORDER BY ChapterIndex",
-                (item_id,),
-            ).fetchall()
-            preserved_ticks_now = {
-                int(row[0])
-                for row in existing_rows
-                if not is_tool_managed_chapter(
-                    row[0],
-                    row[1],
-                    row[2],
-                    row[4],
-                    managed_image_dir=db_chap_prefix,
-                )
-            }
-            merged_rows = merge_chapter_rows(
-                existing_rows,
-                new_rows,
-                managed_image_dir=db_chap_prefix,
-            )
+            merged_rows = [(ticks, name, image, date, 0) for ticks, name, image, date in sorted(new_rows)]
             chapters_to_insert = []
             for index, (ticks, name, img_db_path, img_date, marker) in enumerate(merged_rows):
                 LOGGER.info(
-                    "  [%d] %-20s ticks=%d（%s）%s",
+                    "  [%d] %-20s ticks=%d（%s）",
                     index,
                     name,
                     ticks,
                     format_hms(ticks / TICKS_PER_SECOND),
-                    " [保留原章节]" if ticks in preserved_ticks_now else "",
                 )
                 chapters_to_insert.append((
                     item_id,
@@ -1375,7 +1337,7 @@ def update_emby_chapters(
                     marker,
                 ))
 
-            # 仅替换本工具管理的章节；其余章节按原内容与 marker 写回。
+            # 替换该媒体条目的全部章节。
             conn.execute("DELETE FROM Chapters3 WHERE ItemId = ?", (item_id,))
             conn.executemany(
                 "INSERT INTO Chapters3 "

@@ -163,7 +163,9 @@ def settings(db):
             "emby_url": data.get("emby_url", os.getenv("EMBY_URL", "")),
             "emby_db": data.get("emby_db", os.getenv("EMBY_DB", "")),
             "emby_auto": data.get("emby_auto", False),
-            "emby_threshold": data.get("emby_threshold", 2.0)}
+            "emby_threshold": data.get("emby_threshold", 1.5),
+            "review_threshold": data.get("review_threshold", 2.0),
+            "merge_gap": data.get("merge_gap", 180)}
 
 
 def media_files(root, scan_subdirectories=False):
@@ -330,15 +332,11 @@ def worker():
 
 
 def optional_candidates(video_id, path, config, confirmed_start, duration, seconds):
-    from src.asmr_detector import DetectionError, EndNotFound, FrameExtractor, detect_duozhi_start, detect_end
+    from src.asmr_detector import DetectionError, EndNotFound, FrameExtractor, detect_end
     candidates, notices = [], []
     check = lambda: scan_progress(video_id, seconds)
     if config.get('audio_start_mode') == 'stereo_balance':
-        try:
-            start = detect_duozhi_start(str(path), ffmpeg(), progress=check)
-            candidates.append((start, start + 1, 'start_boundary', '声道平衡变化候选，未经校准，需人工复核'))
-        except DetectionError:
-            notices.append('声道起点未找到或解码失败')
+        notices.append('声道平衡起点未使用特征库匹配，已跳过；请使用已确认的起点样本')
     ocr = config.get('ocr')
     if isinstance(ocr, dict) and ocr.get('enabled') is True:
         if not (ocr.get('strong_keywords') or ocr.get('weak_keywords')):
@@ -367,7 +365,9 @@ def optional_candidates(video_id, path, config, confirmed_start, duration, secon
 def scan_job(video_id):
     import numpy as np
     from src.asmr_boundary import rank_candidates
-    from src.asmr_report import scan, stereo_candidates
+    from src.asmr_report import scan
+    from src.asmr_matching import programme_windows
+    from src.asmr_segments import merge_programmes
     scan_progress(video_id, 0)
     with LOCK, connect() as db:
         video, path = safe_video(db, video_id)
@@ -378,10 +378,11 @@ def scan_job(video_id):
         stat = path.stat()
         if stat.st_size != video['size'] or stat.st_mtime != video['mtime'] or time.time() - stat.st_mtime < 120:
             raise ValueError('录播已变化或仍在写入，请重新提交')
-        reference = db.execute("SELECT s.features,s.label,s.review,v.id video_id FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"],)).fetchall() if video["profile_id"] else []
+        reference = db.execute("SELECT s.features,s.label,s.review,v.id video_id FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.label IS NOT NULL AND s.label != '' AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
         boundary_refs = db.execute("SELECT b.vector FROM boundary_samples b JOIN segments s ON s.id=b.segment_id JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.review IN ('correct','missed') ORDER BY s.id DESC LIMIT 100", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
         profile = db.execute('SELECT config FROM profiles WHERE id=?', (video['profile_id'],)).fetchone() if video['profile_id'] else None
         config = json.loads(profile['config']) if profile else {}
+        scan_settings = settings(db)
         confirmed = db.execute("SELECT min(start) FROM segments WHERE video_id=? AND label='ASMR正式开始' AND review IN ('correct','missed')", (video_id,)).fetchone()[0]
         db.execute("UPDATE videos SET status='running',updated=? WHERE id=?", (time.time(), video_id))
         db.execute("INSERT INTO scan_history(video_id,status,started) VALUES(?,'running',?)", (video_id, time.time()))
@@ -389,11 +390,34 @@ def scan_job(video_id):
     duration = FrameExtractor(str(path), ffmpeg=ffmpeg()).probe_duration()
     with LOCK, connect() as db:
         db.execute("UPDATE videos SET duration=? WHERE id=?", (duration if duration and math.isfinite(duration) and duration > 0 else None, video_id))
-    features, impacts = scan(str(path), ffmpeg(), progress=lambda seconds: scan_progress(video_id, seconds))
+    features, _ = scan(str(path), ffmpeg(), progress=lambda seconds: scan_progress(video_id, seconds))
     scan_progress(video_id, len(features))
-    stereo = stereo_candidates(features)
-    boundary = rank_candidates(features, [json.loads(r["vector"]) for r in boundary_refs]) if boundary_refs else []
+    boundary = [r for r in rank_candidates(features, [json.loads(r["vector"]) for r in boundary_refs])
+                if r['distance'] <= scan_settings['review_threshold']] if boundary_refs else []
     extra, notices = optional_candidates(video_id, path, config, confirmed, duration, len(features))
+    references = []
+    for row in reference:
+        if row['video_id'] == video_id or not row['label']:
+            continue
+        try:
+            stored = json.loads(row["features"])
+            if isinstance(stored, list):
+                vectors = [stored]
+            elif isinstance(stored, dict) and stored.get("version") == 2:
+                windows = stored.get("windows", [])
+                indices = np.linspace(0, len(windows) - 1, min(len(windows), MAX_REFERENCE_WINDOWS), dtype=int) if windows else []
+                vectors = [windows[i]["features"] for i in indices]
+            else:
+                continue
+            for vector in vectors:
+                if len(vector) == 8 and all(isinstance(x, (float, int)) and math.isfinite(x) for x in vector):
+                    references.append({'vector': vector, 'label': row['label'], 'review': row['review']})
+        except (TypeError, ValueError, KeyError):
+            continue
+    if not any(r['review'] in ('correct', 'missed') for r in references):
+        notices.append('缺少同主播其他录播的有效正样本，未生成音频节目候选；请先人工标注并等待特征提取')
+    matches = programme_windows(features, references, scan_settings['review_threshold'],
+                                progress=lambda: scan_progress(video_id, len(features)))
     scan_progress(video_id, len(features))
     with LOCK, connect() as db:
         if db.execute("SELECT status FROM videos WHERE id=?", (video_id,)).fetchone()[0] in ('cancelled', 'cancelling'):
@@ -403,49 +427,25 @@ def scan_job(video_id):
             raise ValueError('分析期间录播发生变化，请重新提交')
         # Re-analysis must not erase reviewed annotations.
         db.execute("DELETE FROM segments WHERE video_id=? AND source='detector' AND review='pending'", (video_id,))
-        existing = db.execute("SELECT start,end,kind FROM segments WHERE video_id=? AND source='detector'", (video_id,)).fetchall()
-        scale = np.array([10, 5, 10, .4, 1000, .2, .2, .5])
-        reference_vectors = []
-        reference_owners = []
-        for row in reference:
-            stored = json.loads(row["features"])
-            if isinstance(stored, list):
-                vectors = [stored]  # Version 1: one vector per annotation.
-            elif isinstance(stored, dict) and stored.get("version") == 2:
-                windows = stored.get("windows", [])
-                indices = np.linspace(0, len(windows) - 1, min(len(windows), MAX_REFERENCE_WINDOWS), dtype=int) if windows else []
-                vectors = [windows[i]["features"] for i in indices]
-            else:
-                continue
-            for vector in vectors:
-                if len(vector) == 8 and all(isinstance(x, (float, int)) and math.isfinite(x) for x in vector):
-                    reference_vectors.append(vector)
-                    reference_owners.append(row)
-        library = np.asarray(reference_vectors) if reference_vectors else None
+        existing = db.execute("SELECT start,end,kind FROM segments WHERE video_id=? AND review != 'pending'", (video_id,)).fetchall()
         rows = []
-        for start, end, kind in ([(a, b, "impact") for a, b in impacts] + [(i["seconds"], i["seconds"] + 1, "transition") for i in stereo]):
-            if any(row["kind"] == kind and row["start"] <= end and start <= row["end"] for row in existing):
+        groups = {}
+        for window in matches:
+            if any(row['start'] < window['end'] and window['start'] < row['end'] for row in existing):
                 continue
-            suggestion = ""
-            if library is not None:
-                dist = np.sqrt(np.sum(((library - features[min(int(start), len(features)-1)]) / scale) ** 2, axis=1))
-                best = int(np.argmin(dist))
-                matches = {}
-                for category, reviews in (("positive", ("correct", "missed")), ("negative", ("false_positive",))):
-                    indices = [i for i, owner in enumerate(reference_owners) if owner["review"] in reviews]
-                    if indices:
-                        index = min(indices, key=lambda i: dist[i])
-                        matches[category] = {"label": reference_owners[index]["label"], "distance": round(float(dist[index]), 3)}
-                cross = {}
-                for category, reviews in (("positive", ("correct", "missed")), ("negative", ("false_positive",))):
-                    indices = [i for i, owner in enumerate(reference_owners) if owner['video_id'] != video_id and owner['review'] in reviews and owner['label']]
-                    if category == 'negative' and 'positive' in cross:
-                        indices = [i for i in indices if reference_owners[i]['label'] == cross['positive']['label']]
-                    if indices:
-                        index = min(indices, key=lambda i: dist[i])
-                        cross[category] = {"label": reference_owners[index]["label"], "distance": float(dist[index])}
-                suggestion = json.dumps({"nearest_label": reference_owners[best]["label"], "nearest_review": reference_owners[best]["review"], "distance": round(float(dist[best]), 3), "matches": matches, "cross_matches": cross}, ensure_ascii=False)
-            rows.append((video_id, start, end, kind, suggestion))
+            barrier = sum(row['end'] <= window['start'] for row in existing)
+            groups.setdefault(barrier, []).append(window)
+        merged = [item for group in groups.values() for item in merge_programmes(group, scan_settings['merge_gap'])]
+        for item in merged:
+            start, end = item['start'], item['end']
+            positive = {'label': item['label'], 'distance': item['distance']}
+            distances = {'positive': positive}
+            if item.get('negative_distance') is not None:
+                distances['negative'] = {'label': item['label'], 'distance': item['negative_distance']}
+            suggestion = json.dumps({'nearest_label': item['label'], 'distance': item['distance'],
+                                     'matches': distances, 'cross_matches': distances,
+                                     'parts': item['parts']}, ensure_ascii=False)
+            rows.append((video_id, start, end, 'programme', suggestion))
         for item in boundary:
             start = item["seconds"]
             if any(row["kind"] == "start_boundary" and row["start"] <= start + 1 and start <= row["end"] for row in existing):
@@ -491,7 +491,7 @@ def emby_chapters(video_id, write=False):
             raise ValueError('无法确定录播时长')
         result = chapter_candidates(rows, config['emby_threshold'], duration)
         if write:
-            item_id = write_chapters(config['emby_db'], str(path), result['chapters'])
+            item_id = write_chapters(config['emby_db'], str(path), result['chapters'], ffmpeg=ffmpeg())
             secrets = read_json(secret_file())
             token = secrets.get('emby_token') or os.getenv('EMBY_TOKEN', '')
             if config['emby_url'] and token:
@@ -611,10 +611,10 @@ def restore(blob):
             if version not in (1, 2) or (version == 2 and "settings.json" not in names):
                 raise ValueError("备份版本不支持")
             restored_config = json.loads(archive.read("settings.json")) if version == 2 else None
-            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or (not isinstance(v, bool) if k in ("scan_subdirectories", "emby_auto") else not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= 100) if k == "emby_threshold" else not isinstance(v, str)) for k, v in restored_config.items())):
+            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or (not isinstance(v, bool) if k in ("scan_subdirectories", "emby_auto") else not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= (3600 if k == 'merge_gap' else 100)) if k in ('emby_threshold', 'review_threshold', 'merge_gap') else not isinstance(v, str)) for k, v in restored_config.items())):
                 raise ValueError("备份配置无效")
             if restored_config is not None:
-                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db", "scan_subdirectories", "emby_auto", "emby_threshold"}
+                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db", "scan_subdirectories", "emby_auto", "emby_threshold", "review_threshold", "merge_gap"}
                 if set(restored_config) - allowed:
                     raise ValueError("备份配置包含未知项目")
                 validate_url(restored_config.get("webdav_url", ""), ("https",))
@@ -942,11 +942,12 @@ class Handler(BaseHTTPRequestHandler):
                         if not isinstance(data['emby_auto'], bool):
                             raise ValueError('自动写入设置无效')
                         config['emby_auto'] = data['emby_auto']
-                    if 'emby_threshold' in data:
-                        threshold = float(data['emby_threshold'])
-                        if not math.isfinite(threshold) or not 0 <= threshold <= 100:
-                            raise ValueError('样本距离门槛无效')
-                        config['emby_threshold'] = threshold
+                    for key, maximum in (('emby_threshold', 100), ('review_threshold', 100), ('merge_gap', 3600)):
+                        if key in data:
+                            value = float(data[key])
+                            if not math.isfinite(value) or not 0 <= value <= maximum:
+                                raise ValueError('样本距离门槛或合并间隔无效')
+                            config[key] = value
                     if "scan_subdirectories" in data:
                         if not isinstance(data["scan_subdirectories"], bool):
                             raise ValueError("子目录扫描设置无效")

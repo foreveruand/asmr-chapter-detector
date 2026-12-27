@@ -34,3 +34,35 @@ def compare(query, references):
         item = results.setdefault(label, {})
         item[category] = min(distance, item.get(category, math.inf))
     return results
+
+
+def programme_windows(features, references, threshold, window_seconds=2, progress=None):
+    """Match consecutive mean feature windows to labelled, cross-recording samples."""
+    if not references:
+        return []
+    vectors = np.asarray([r['vector'] for r in references], dtype=float) / SCALE
+    positive = np.array([r['review'] in ('correct', 'missed') and bool(r['label']) for r in references])
+    negatives = {}
+    for i, reference in enumerate(references):
+        if reference['review'] == 'false_positive' and reference['label']:
+            negatives.setdefault(reference['label'], []).append(i)
+    if not positive.any():
+        return []
+    result = []
+    for start in range(0, len(features), window_seconds):
+        if progress and start % 120 == 0:
+            progress()
+        window = features[start:start + window_seconds]
+        if not len(window):
+            continue
+        query = np.mean(window, axis=0) / SCALE
+        distances = np.linalg.norm(vectors - query, axis=1)
+        index = int(np.argmin(np.where(positive, distances, np.inf)))
+        distance = float(distances[index])
+        label = references[index]['label']
+        indices = negatives.get(label, [])
+        negative = float(np.min(distances[indices])) if indices else None
+        if math.isfinite(distance) and distance <= threshold and (negative is None or negative > distance):
+            result.append({'start': start, 'end': start + len(window), 'label': label, 'distance': distance,
+                           'negative_distance': negative})
+    return result

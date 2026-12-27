@@ -112,12 +112,12 @@ class WebTests(unittest.TestCase):
         config = {'audio_start_mode': 'stereo_balance', 'ocr': {'enabled': True, 'strong_keywords': ['example']}}
         with patch.object(web, 'scan_progress'), patch.object(web, 'ffmpeg', return_value='ffmpeg'), patch.object(asmr_detector, 'detect_duozhi_start', return_value=200), patch.object(asmr_detector, 'detect_end', return_value=500) as end:
             candidates, notices = web.optional_candidates(1, self.root / 'video.mkv', config, None, 1000, 1000)
-            self.assertEqual(candidates[0][2], 'start_boundary')
+            self.assertEqual(candidates, [])
             self.assertTrue(notices)
             end.assert_not_called()
             candidates, notices = web.optional_candidates(1, self.root / 'video.mkv', config, 200, 1000, 1000)
-            self.assertEqual([c[2] for c in candidates], ['start_boundary', 'ocr_end'])
-            self.assertFalse(notices)
+            self.assertEqual([c[2] for c in candidates], ['ocr_end'])
+            self.assertTrue(notices)
             from src.asmr_web_emby import chapter_candidates
             rows = [{'id': i, 'start': c[0], 'label': '', 'review': 'pending', 'suggestion': json.dumps({'notice': c[3]})} for i, c in enumerate(candidates)]
             self.assertEqual(chapter_candidates(rows, 2, 1000)['chapters'], [])
@@ -264,11 +264,14 @@ class WebTests(unittest.TestCase):
             video = web.enqueue(audio)
         values = [-20, 2, 1, .1, 1000, .1, .1, 0]
         with web.connect() as db:
-            db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,features) VALUES(?,0,1,'manual','missed','test',?)", (video, json.dumps(values)))
+            profile = db.execute("INSERT INTO profiles(platform,name) VALUES('test','one')").lastrowid
+            db.execute('UPDATE videos SET profile_id=? WHERE id=?', (profile, video))
+            other = db.execute("INSERT INTO videos(path,profile_id,size,mtime,updated) VALUES('other',?,0,0,1)", (profile,)).lastrowid
+            db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,features) VALUES(?,0,1,'manual','missed','test',?)", (other, json.dumps(values)))
         with patch.object(asmr_report, 'scan', return_value=(np.tile(values, (3, 1)), [(1, 2)])), patch.object(asmr_report, 'stereo_candidates', return_value=[]), patch.object(web, 'ffmpeg', return_value='ffmpeg'):
             web.scan_job(video)
         with web.connect() as db:
-            suggestion = json.loads(db.execute("SELECT suggestion FROM segments WHERE kind='impact'").fetchone()[0])
+            suggestion = json.loads(db.execute("SELECT suggestion FROM segments WHERE kind='programme'").fetchone()[0])
         self.assertEqual(suggestion['nearest_label'], 'test')
         self.assertEqual(suggestion['distance'], 0)
 
@@ -347,12 +350,17 @@ class WebTests(unittest.TestCase):
             config = json.load(result)['settings']
             self.assertEqual(config['watch_dir'], str(self.root))
             self.assertFalse(config['scan_subdirectories'])
-        req = urllib.request.Request(base + '/api/settings', data=json.dumps({'emby_threshold': 3}).encode(), headers={'Authorization':auth, 'X-ASMR-Request':'1'}, method='POST')
+        req = urllib.request.Request(base + '/api/settings', data=json.dumps({'emby_threshold': 3, 'review_threshold': 2.5, 'merge_gap': 120}).encode(), headers={'Authorization':auth, 'X-ASMR-Request':'1'}, method='POST')
         with urllib.request.urlopen(req) as result:
             self.assertTrue(json.load(result)['ok'])
         with web.connect() as db:
             config = web.settings(db)
             self.assertEqual((config['watch_dir'], config['mode'], config['emby_threshold']), (str(self.root), 'manual', 3))
+            self.assertEqual((config['review_threshold'], config['merge_gap']), (2.5, 120))
+        req = urllib.request.Request(base + '/api/settings', data=json.dumps({'merge_gap': 3601}).encode(), headers={'Authorization':auth, 'X-ASMR-Request':'1'}, method='POST')
+        with self.assertRaises(urllib.error.HTTPError) as failure:
+            urllib.request.urlopen(req)
+        self.assertEqual(failure.exception.code, 400)
         payload = json.dumps({'watch_dir': str(self.root), 'mode':'manual', 'schedule':'03:00',
                               'webdav_url':'https://example.invalid/dav', 'webdav_user':'test',
                               'webdav_password':'sample-credential', 'emby_token':'sample-token', 'scan_subdirectories': True}).encode()
@@ -523,14 +531,15 @@ class WebTests(unittest.TestCase):
             profile = db.execute("INSERT INTO profiles(platform,name) VALUES('test','one')").lastrowid
             stat = audio.stat()
             video = db.execute("INSERT INTO videos(path,profile_id,size,mtime,updated) VALUES(?,?,?,?,1)", (str(audio), profile, stat.st_size, stat.st_mtime)).lastrowid
-            db.executemany("INSERT INTO segments(video_id,start,end,kind,review,label,features) VALUES(?,0,1,'manual',?,?,?)", [(video, 'correct', 'positive', json.dumps([1]*8)), (video, 'false_positive', 'negative', json.dumps([0]*8))])
+            other = db.execute("INSERT INTO videos(path,profile_id,size,mtime,updated) VALUES('other',?,0,0,1)", (profile,)).lastrowid
+            db.executemany("INSERT INTO segments(video_id,start,end,kind,review,label,features) VALUES(?,0,1,'manual',?,?,?)", [(other, 'correct', 'positive', json.dumps([0]*8)), (other, 'false_positive', 'positive', json.dumps([1]*8))])
         with patch.object(asmr_report, 'scan', return_value=(np.zeros((3, 8)), [(1, 2)])), patch.object(asmr_report, 'stereo_candidates', return_value=[]), patch.object(web, 'ffmpeg', return_value='ffmpeg'):
             web.scan_job(video)
         with web.connect() as db:
-            suggestion = json.loads(db.execute("SELECT suggestion FROM segments WHERE kind='impact'").fetchone()[0])
+            suggestion = json.loads(db.execute("SELECT suggestion FROM segments WHERE kind='programme'").fetchone()[0])
         self.assertEqual(suggestion['matches']['positive']['label'], 'positive')
-        self.assertEqual(suggestion['matches']['negative']['label'], 'negative')
-        self.assertLess(suggestion['matches']['negative']['distance'], suggestion['matches']['positive']['distance'])
+        self.assertEqual(suggestion['matches']['negative']['label'], 'positive')
+        self.assertLess(suggestion['matches']['positive']['distance'], suggestion['matches']['negative']['distance'])
 
 
 if __name__ == '__main__':

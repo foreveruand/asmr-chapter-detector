@@ -3,8 +3,11 @@ import json
 import math
 import os
 import sqlite3
+import subprocess
+import time
+import uuid
+from pathlib import Path
 
-MIN_INTERVAL = 180
 TICKS = 10_000_000
 
 
@@ -42,40 +45,70 @@ def chapter_candidates(rows, threshold, duration):
             skipped.append({**item, 'reason': reason})
         else:
             eligible.append(item)
-    # Confirmed annotations win conflicts, then nearest candidates; output is chronological.
+    # Confirmed annotations win exact timestamp conflicts, then nearest candidates.
     selected = []
     for item in sorted(eligible, key=lambda x: (not x['confirmed'], x['distance'], x['start'], x['id'])):
-        if any(abs(item['start'] - other['start']) < MIN_INTERVAL for other in selected):
-            skipped.append({**item, 'reason': '与更高优先级章节间隔不足 180 秒'})
+        if any(int(item['start'] * TICKS) == int(other['start'] * TICKS) for other in selected):
+            skipped.append({**item, 'reason': '与更高优先级章节时间相同'})
         else:
             selected.append(item)
     return {'chapters': sorted(selected, key=lambda x: x['start']), 'skipped': skipped}
 
 
-def write_chapters(db_path, video_path, chapters):
-    """Replace chapters atomically, without creating backups or touching thumbnails."""
+def write_chapters(db_path, video_path, chapters, ffmpeg='ffmpeg'):
+    """Prepare thumbnails, then atomically replace all chapters for the item."""
     if not chapters:
         raise ValueError('没有符合条件的章节')
     if not os.path.isfile(db_path):
         raise ValueError('Emby 数据库不存在')
     conn = sqlite3.connect(db_path, timeout=30)
+    created = []
+    committed = False
     try:
-        conn.execute('BEGIN IMMEDIATE')
         paths = {os.path.normpath(video_path), os.path.normpath(video_path).replace('/', '\\')}
-        matches = conn.execute('SELECT Id FROM MediaItems WHERE Path IN (?,?)', tuple(paths) if len(paths) == 2 else (next(iter(paths)), next(iter(paths)))).fetchall()
+        matches = conn.execute('SELECT Id,guid FROM MediaItems WHERE Path IN (?,?)', tuple(paths) if len(paths) == 2 else (next(iter(paths)), next(iter(paths)))).fetchall()
         if len(matches) != 1:
             raise ValueError('Emby 条目不存在或路径匹配不唯一')
-        item = matches[0][0]
+        item, guid = matches[0]
+        try:
+            key = uuid.UUID(bytes_le=guid).hex
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError('无法确定 Emby 元数据目录，未写入章节')
+        prefix = f'%MetadataPath%/library/{key[:2]}/{key}/chapters/asmr-web-'
+        directory = Path(db_path).resolve().parent.parent / 'metadata' / 'library' / key[:2] / key / 'chapters'
+        directory.mkdir(parents=True, exist_ok=True)
+        prepared = []
+        for chapter in chapters:
+            ticks = int(chapter['start'] * TICKS)
+            name = f'asmr-web-{uuid.uuid4().hex}.jpg'
+            target = directory / name
+            created.append(target)
+            try:
+                subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-ss', str(chapter['start']),
+                                '-i', video_path, '-frames:v', '1', '-vf', 'scale=-2:320',
+                                '-q:v', '2', '-y', str(target)], check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+                if not target.is_file() or target.stat().st_size == 0:
+                    raise ValueError('章节图片为空')
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise ValueError('章节图片提取失败，未写入章节') from exc
+            prepared.append((ticks, chapter['label'], prefix + name.removeprefix('asmr-web-'), int(time.time()), 0))
+        conn.execute('BEGIN IMMEDIATE')
+        merged = sorted(prepared, key=lambda r: r[0])
         conn.execute('DELETE FROM Chapters3 WHERE ItemId=?', (item,))
-        conn.executemany('INSERT INTO Chapters3 (ItemId,ChapterIndex,StartPositionTicks,Name,ImagePath,ImageDateModified,MarkerType) VALUES (?,?,?,?,NULL,NULL,0)',
-                         [(item, i, int(c['start'] * TICKS), c['label']) for i, c in enumerate(chapters)])
-        saved = conn.execute('SELECT StartPositionTicks,Name FROM Chapters3 WHERE ItemId=? ORDER BY ChapterIndex', (item,)).fetchall()
-        if saved != [(int(c['start'] * TICKS), c['label']) for c in chapters]:
+        conn.executemany('INSERT INTO Chapters3 (ItemId,ChapterIndex,StartPositionTicks,Name,ImagePath,ImageDateModified,MarkerType) VALUES (?,?,?,?,?,?,?)',
+                         [(item, i, *row) for i, row in enumerate(merged)])
+        saved = conn.execute('SELECT StartPositionTicks,Name,ImagePath,ImageDateModified,MarkerType FROM Chapters3 WHERE ItemId=? ORDER BY ChapterIndex', (item,)).fetchall()
+        if saved != merged:
             raise ValueError('章节回读校验失败')
         conn.commit()
+        committed = True
         return item
     except BaseException:
         conn.rollback()
         raise
     finally:
         conn.close()
+        if not committed:
+            for path in created:
+                path.unlink(missing_ok=True)
