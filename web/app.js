@@ -59,6 +59,7 @@ function parseTime(value) {
 ['start','end','manual-start','manual-end'].forEach(id=>$(id).addEventListener('blur',()=>{if($(id).value.trim())try{$(id).value=formatTime(parseTime($(id).value))}catch{}}));
 const settingsCard=$('settings-save').parentElement;
 const extra=document.createElement('div');
+settingsCard.insertBefore(extra,$('settings-save'));
 const subdirectoriesLabel=document.createElement('label'), subdirectories=document.createElement('input');
 subdirectories.id='scan-subdirectories';subdirectories.type='checkbox';subdirectoriesLabel.append(subdirectories,' 扫描子文件夹');extra.append(subdirectoriesLabel);
 settingsCard.querySelector('p').textContent='最多遍历 500 个目录、2000 个文件；最近 120 秒有修改的文件暂不分析。';
@@ -68,6 +69,7 @@ settingsField('ffmpeg','FFmpeg 路径（留空使用内置）');
 settingsField('review-threshold','音频待复核距离上限（实验性，越小越严格）','number');
 $('review-threshold').min='0';$('review-threshold').max='100';$('review-threshold').step='0.1';
 settingsField('merge-gap','相同节目合并容忍时间（秒）','number');
+settingsField('feature-min-seconds','短样本扩展采样时长（秒，0–300）','number');
 $('merge-gap').min='0';$('merge-gap').max='3600';$('merge-gap').step='1';
 const audioNote=document.createElement('p');audioNote.className='muted';audioNote.textContent='音频节目识别需要同主播其他录播的已确认正样本。距离不是准确率；修改参数后需重新扫描。';extra.append(audioNote);
 settingsField('webdav-url','WebDAV HTTPS 目录地址','text','',$('webdav-settings'));
@@ -79,7 +81,6 @@ settingsField('emby-token','Emby Token（留空保留已有值）','password',''
 settingsField('emby-threshold','待复核项写入距离上限（越小越严格，非准确率）','number','',$('emby-settings'));
 $('emby-threshold').min='0';$('emby-threshold').max='100';$('emby-threshold').step='0.1';
 const autoLabel=document.createElement('label'), autoInput=document.createElement('input');autoInput.type='checkbox';autoInput.id='emby-auto';autoLabel.append(autoInput,' 扫描后自动写入 Emby 章节（实验性）');$('emby-settings').append(autoLabel);
-settingsCard.insertBefore(extra,$('settings-save'));
 const secretNote=document.createElement('p');secretNote.className='muted';secretNote.textContent='凭据以本地文件权限 0600 保存，不包含在备份中；请只通过可信加密网络访问此页面。';$('emby-settings').append(secretNote);
 const ocrEnabledLabel=document.createElement('label'),ocrEnabled=document.createElement('input');ocrEnabled.type='checkbox';ocrEnabled.id='ocr-enabled';ocrEnabledLabel.append(ocrEnabled,' 启用 OCR 结束候选（需安装 OCR 依赖及已确认起点）');$('ocr-weak').parentElement.after(ocrEnabledLabel);
 $('audio-mode').querySelector('option[value="stereo_balance"]').textContent='声道平衡变化（Web 扫描不启用）';
@@ -121,8 +122,9 @@ function selectSegment(segment) {
   $('start').value=formatTime(segment.start); $('end').value=formatTime(segment.end); $('label').value=segment.label || (segment.kind==='start_boundary' ? 'ASMR正式开始' : suggestedLabel); $('note').value=segment.note;
   $('audio').src=`/api/audio?id=${segment.id}`;
   let hint='暂无相似样本'; if(segment.suggestion) { try {const s=JSON.parse(segment.suggestion),m=s.matches;hint=s.notice|| (m?['positive','negative'].filter(k=>m[k]).map(k=>`${k==='positive'?'正确样本':'误报样本'}：${m[k].label || '未分类'} · 距离 ${Number(m[k].distance).toFixed(3)}`).join('；')+ '（距离非概率）':`最近样本：${s.nearest_label || '未分类'} · ${s.nearest_review || '已确认样本'} · 距离 ${s.distance}（非概率）`);} catch {} }
-  if(segment.suggestion) try {const s=JSON.parse(segment.suggestion);if(s.parts?.length>1)hint+=`；合并详情：${s.parts.map(p=>`${formatTime(p.start)}–${formatTime(p.end)} ${p.label}`).join('、')}`;} catch {}
   text($('suggestion'), hint);
+  let details=$('merge-details');if(!details){details=document.createElement('details');details.id='merge-details';details.className='muted';$('suggestion').after(details)}details.replaceChildren();details.open=false;details.hidden=true;
+  try {const parts=JSON.parse(segment.suggestion || '{}').parts;if(Array.isArray(parts)&&parts.length>1){const summary=document.createElement('summary'),body=document.createElement('div');text(summary,`合并详情（${parts.length} 个片段）`);text(body,parts.map(p=>`${formatTime(p.start)}–${formatTime(p.end)} ${p.label}`).join('、'));details.append(summary,body);details.hidden=false}} catch {}
   renderSegments();
 }
 $('evidence-open').onclick=()=>action(async()=>{if(!selected)throw Error('请先选择片段');const id=selected.id, chart=$('evidence-chart');text(chart,'正在分析，请稍候…');$('evidence-dialog').showModal();try{const data=await api('/api/evidence?id='+id);if(!selected || selected.id!==id || !$('evidence-dialog').open)return;if(!Array.isArray(data.timeline))throw Error('服务版本过旧，请重启服务后重试');chart.replaceChildren();featureNames.forEach((name,i)=>{const points=data.timeline.filter(p=>Number.isFinite(p.offset)&&Number.isFinite(p.features?.[i])).map(p=>({x:p.offset,y:p.features[i]}));if(points.length)chart.append(curveChart(name,points,x=>`${x>0?'+':''}${x} 秒`))})}catch(e){text(chart,'分析失败：'+e.message)}});
@@ -152,7 +154,7 @@ function render() {
   renderTasks(state);renderLogs(state); $('manual-video').replaceChildren(); state.videos.forEach(v=>option($('manual-video'),v.id,filename(v.path)));$('manual-video').value=String(videoId || '');
   $('watch-dir').value=state.settings.watch_dir;$('mode').value=state.settings.mode;$('schedule').value=state.settings.schedule;$('scan-subdirectories').checked=state.settings.scan_subdirectories;
   $('temp-dir').value=state.settings.temp_dir;$('ffmpeg').value=state.settings.ffmpeg;$('webdav-url').value=state.settings.webdav_url;$('webdav-user').value=state.settings.webdav_user;$('emby-url').value=state.settings.emby_url;$('emby-db').value=state.settings.emby_db;
-  $('emby-auto').checked=state.settings.emby_auto;$('emby-threshold').value=state.settings.emby_threshold;$('review-threshold').value=state.settings.review_threshold;$('merge-gap').value=state.settings.merge_gap;document.querySelector('header .pill').textContent=state.auto_emby;
+  $('emby-auto').checked=state.settings.emby_auto;$('emby-threshold').value=state.settings.emby_threshold;$('review-threshold').value=state.settings.review_threshold;$('merge-gap').value=state.settings.merge_gap;$('feature-min-seconds').value=state.settings.feature_min_seconds;document.querySelector('header .pill').textContent=state.auto_emby;
   $('webdav-password').placeholder=state.secret_status.webdav_password?'已配置；留空保留':'尚未配置';$('emby-token').placeholder=state.secret_status.emby_token?'已配置；留空保留':'尚未配置';
 }
 async function refresh(restore=false){state=await api('/api/state');render();await loadSegments(restore)}
@@ -172,9 +174,10 @@ async function loadSamples(){
 $('sample-prev').onclick=()=>action(async()=>{samplePage--;await loadSamples()});$('sample-next').onclick=()=>action(async()=>{samplePage++;await loadSamples()});$('sample-close').onclick=()=>$('sample-dialog').close();
 function showSample(sample){
   const chart=$('sample-chart');chart.replaceChildren();text($('sample-info'),`${filename(sample.path)} · ${formatTime(sample.start)} – ${formatTime(sample.end)} · ${sample.label || '未分类'}`);
+  const redo=document.createElement('button');text(redo,'重新提取此样本');redo.onclick=()=>action(async()=>{if(!confirm('使用当前采样设置重新提取此样本？原标记不变，提取完成前保留原特征。'))return;redo.disabled=true;try{await api('/api/profile-sample-reextract',{id:sample.id,profile_id:sampleProfile.id,revision:sample.feature_revision});$('sample-dialog').close();await refresh();await loadSamples();notify('已加入特征提取队列')}finally{redo.disabled=false}});chart.append(redo);
   let features=null,boundary=null;try{if(sample.features)features=JSON.parse(sample.features);if(sample.boundary)boundary=JSON.parse(sample.boundary)}catch{ text(chart,'特征数据无法解析');$('sample-dialog').showModal();return }
   const windows=Array.isArray(features)?[{offset:0,features}]:Array.isArray(features?.windows)?features.windows:[];
-  if(windows.length){const heading=document.createElement('h4');text(heading,`片段特征（${windows.length} 个采样窗口）`);chart.append(heading);featureNames.forEach((name,i)=>{const points=windows.filter(w=>Number.isFinite(w.offset)&&Array.isArray(w.features)&&Number.isFinite(w.features[i])).map(w=>({x:w.offset,y:w.features[i]})).sort((a,b)=>a.x-b.x);if(points.length)chart.append(curveChart(name,points,x=>formatTime(x)))})}
+  if(windows.length){const heading=document.createElement('h4');text(heading,`片段特征（${windows.length} 个采样窗口，相对标记起点）`);chart.append(heading);featureNames.forEach((name,i)=>{const points=windows.filter(w=>Number.isFinite(w.offset)&&Array.isArray(w.features)&&Number.isFinite(w.features[i])).map(w=>({x:w.offset,y:w.features[i]})).sort((a,b)=>a.x-b.x);if(points.length)chart.append(curveChart(name,points,x=>(x<0?'-':'')+formatTime(Math.abs(x))))})}
   if(Array.isArray(boundary)&&boundary.length===24){const heading=document.createElement('h4'),note=document.createElement('p');text(heading,'起点特征：前后 60 秒中位数');text(note,'历史起点样本只保存前后两个中位数，没有逐秒数据；图中仅显示两个点，不推测中间走势。');note.className='muted';chart.append(heading,note);featureNames.forEach((name,i)=>{const before=Number(boundary[i]),after=Number(boundary[i+8]);if(Number.isFinite(before)&&Number.isFinite(after))chart.append(curveChart(name,[{x:0,y:before},{x:1,y:after}],x=>x===0?'前 60 秒':x===1?'后 60 秒':'',false))})}
   if(!chart.children.length)text(chart,'未找到可展示的特征数据');$('sample-dialog').showModal();
 }
@@ -190,7 +193,7 @@ $('loop').onchange=()=>{if($('loop').checked)try{loopRange()}catch(e){$('loop').
 $('audio').addEventListener('timeupdate',()=>{if(!selected || !$('loop').checked)return;try{const {start,end}=loopRange(),a=$('audio');if(a.currentTime>=end || a.currentTime<start)a.currentTime=start}catch(e){$('loop').checked=false;notify(e.message)}});
 document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.repeat||$('evidence-dialog').open||!$('review').classList.contains('active')||e.target.closest('input,textarea,select,audio'))return;if(e.code==='Space'){if(e.target.closest('button,summary'))return;e.preventDefault();const a=$('audio');if(selected){if(a.paused)a.play().catch(()=>{});else a.pause()}}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();document.querySelector(`[data-seek="${e.key==='ArrowLeft'?'-5':'5'}"]`).click()}else if(['1','2','3'].includes(e.key)){e.preventDefault();document.querySelectorAll('.mark')[Number(e.key)-1].click()}});
 async function saveSettings(page){
-  const fields=page==='monitor'?{watch_dir:$('watch-dir').value,mode:$('mode').value,schedule:$('schedule').value,scan_subdirectories:$('scan-subdirectories').checked,temp_dir:$('temp-dir').value,ffmpeg:$('ffmpeg').value,review_threshold:$('review-threshold').value,merge_gap:$('merge-gap').value}:page==='emby'?{emby_url:$('emby-url').value,emby_db:$('emby-db').value,emby_token:$('emby-token').value,emby_auto:$('emby-auto').checked,emby_threshold:$('emby-threshold').value}:{webdav_url:$('webdav-url').value,webdav_user:$('webdav-user').value,webdav_password:$('webdav-password').value};
+  const fields=page==='monitor'?{watch_dir:$('watch-dir').value,mode:$('mode').value,schedule:$('schedule').value,scan_subdirectories:$('scan-subdirectories').checked,temp_dir:$('temp-dir').value,ffmpeg:$('ffmpeg').value,review_threshold:$('review-threshold').value,merge_gap:$('merge-gap').value,feature_min_seconds:$('feature-min-seconds').value}:page==='emby'?{emby_url:$('emby-url').value,emby_db:$('emby-db').value,emby_token:$('emby-token').value,emby_auto:$('emby-auto').checked,emby_threshold:$('emby-threshold').value}:{webdav_url:$('webdav-url').value,webdav_user:$('webdav-user').value,webdav_password:$('webdav-password').value};
   await api('/api/settings',fields);
   const latest=await api('/api/state');state.settings=latest.settings;state.secret_status=latest.secret_status;
   if(page==='emby'){$('emby-token').value='';$('emby-token').placeholder=latest.secret_status.emby_token?'已配置；留空保留':'尚未配置';document.querySelector('header .pill').textContent=latest.auto_emby}

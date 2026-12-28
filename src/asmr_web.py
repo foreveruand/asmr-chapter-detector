@@ -35,7 +35,7 @@ DB = DATA / "review.db"
 MAX_BODY = 20 * 1024 * 1024
 FEATURE_WINDOW_SECONDS = 2.0
 MAX_FEATURE_WINDOWS = 60
-MAX_REFERENCE_WINDOWS = 5
+MAX_REFERENCE_WINDOWS = 15
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".flac", ".mka", ".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".webm", ".mov"}
 LOCK = threading.RLock()
 EVIDENCE_LOCK = threading.Lock()
@@ -165,7 +165,8 @@ def settings(db):
             "emby_auto": data.get("emby_auto", False),
             "emby_threshold": data.get("emby_threshold", 1.5),
             "review_threshold": data.get("review_threshold", 2.0),
-            "merge_gap": data.get("merge_gap", 180)}
+            "merge_gap": data.get("merge_gap", 180),
+            "feature_min_seconds": data.get("feature_min_seconds", 30)}
 
 
 def media_files(root, scan_subdirectories=False):
@@ -331,7 +332,7 @@ def worker():
             WORK.task_done()
 
 
-def optional_candidates(video_id, path, config, confirmed_start, duration, seconds):
+def optional_candidates(video_id, path, config, confirmed_start, duration, seconds, automatic_start=None):
     from src.asmr_detector import DetectionError, EndNotFound, FrameExtractor, detect_end
     candidates, notices = [], []
     check = lambda: scan_progress(video_id, seconds)
@@ -341,9 +342,11 @@ def optional_candidates(video_id, path, config, confirmed_start, duration, secon
     if isinstance(ocr, dict) and ocr.get('enabled') is True:
         if not (ocr.get('strong_keywords') or ocr.get('weak_keywords')):
             notices.append('OCR 未配置关键词')
-        elif confirmed_start is None or not duration:
-            notices.append('OCR 需要已确认的 ASMR 起点及可探测的时长；请标注后重新检测')
+        elif (confirmed_start is None and automatic_start is None) or not duration:
+            notices.append('OCR 需要已确认的 ASMR 起点或符合门槛的自动起点候选，以及可探测的时长；请标注后重新检测')
         else:
+            start = confirmed_start if confirmed_start is not None else automatic_start
+            source_notice = '；使用未确认的自动起点，需人工复核' if confirmed_start is None else ''
             class CheckedExtractor(FrameExtractor):
                 def get_frame(self, *args, **kwargs):
                     check()
@@ -351,9 +354,9 @@ def optional_candidates(video_id, path, config, confirmed_start, duration, secon
             extractor = CheckedExtractor(str(path), ffmpeg=ffmpeg())
             extractor.ocr_profile = ocr
             try:
-                end = detect_end(extractor, int(confirmed_start), duration)
+                end = detect_end(extractor, int(start), duration)
                 if 0 <= end < duration:
-                    candidates.append((end, min(end + 1, duration), 'ocr_end', 'OCR 结束画面候选，未经校准，需人工复核'))
+                    candidates.append((end, min(end + 1, duration), 'ocr_end', 'OCR 结束画面候选，未经校准，需人工复核' + source_notice))
             except EndNotFound:
                 notices.append('OCR 未发现结束画面')
             except (DetectionError, ImportError, OSError):
@@ -394,24 +397,32 @@ def scan_job(video_id):
     scan_progress(video_id, len(features))
     boundary = [r for r in rank_candidates(features, [json.loads(r["vector"]) for r in boundary_refs])
                 if r['distance'] <= scan_settings['review_threshold']] if boundary_refs else []
-    extra, notices = optional_candidates(video_id, path, config, confirmed, duration, len(features))
+    automatic_start = boundary[0]['seconds'] if boundary else None
+    extra, notices = optional_candidates(video_id, path, config, confirmed, duration, len(features), automatic_start)
     references = []
     for row in reference:
-        if row['video_id'] == video_id or not row['label']:
+        if row['video_id'] == video_id or not row['label'] or row['label'] == 'ASMR正式开始':
             continue
         try:
             stored = json.loads(row["features"])
             if isinstance(stored, list):
-                vectors = [stored]
+                windows = [{'features': stored}]
             elif isinstance(stored, dict) and stored.get("version") == 2:
                 windows = stored.get("windows", [])
-                indices = np.linspace(0, len(windows) - 1, min(len(windows), MAX_REFERENCE_WINDOWS), dtype=int) if windows else []
-                vectors = [windows[i]["features"] for i in indices]
             else:
                 continue
-            for vector in vectors:
+            primary = [w for w in windows if not w.get('context')]
+            context = [w for w in windows if w.get('context')]
+            chosen = []
+            for group in (primary, context):
+                count = min(len(group), MAX_REFERENCE_WINDOWS - len(chosen))
+                if count:
+                    chosen.extend(group[i] for i in np.linspace(0, len(group) - 1, count, dtype=int))
+            for window in chosen:
+                vector = window['features']
                 if len(vector) == 8 and all(isinstance(x, (float, int)) and math.isfinite(x) for x in vector):
-                    references.append({'vector': vector, 'label': row['label'], 'review': row['review']})
+                    if not (window.get('context') and row['review'] == 'false_positive'):
+                        references.append({'vector': vector, 'label': row['label'], 'review': row['review'], 'context': bool(window.get('context'))})
         except (TypeError, ValueError, KeyError):
             continue
     if not any(r['review'] in ('correct', 'missed') for r in references):
@@ -514,15 +525,32 @@ def feature_job(segment_id, revision=None):
         revision = segment["feature_revision"]
         _, path = safe_video(db, segment["video_id"])
         start, end, review, label = segment["start"], segment["end"], segment["review"], segment["label"]
+        minimum = settings(db)['feature_min_seconds']
     duration = end - start
     width = min(FEATURE_WINDOW_SECONDS, duration)
     count = min(MAX_FEATURE_WINDOWS, max(1, math.ceil(duration / FEATURE_WINDOW_SECONDS)))
+    offsets = list(np.linspace(0, duration - width, count))
+    if duration < minimum:
+        from src.asmr_detector import FrameExtractor
+        video_duration = FrameExtractor(str(path), ffmpeg=ffmpeg()).probe_duration()
+        if not video_duration or not math.isfinite(video_duration) or video_duration <= 0:
+            raise ValueError('无法确定录播时长，不能扩展特征采样')
+        left = max(0, start - (minimum - duration) / 2)
+        right = min(video_duration, end + (minimum - duration) / 2)
+        left = max(0, min(left, right - minimum))
+        right = min(video_duration, max(right, left + minimum))
+        context_offsets = []
+        for a, b in ((left, start), (end, right)):
+            n = min(MAX_FEATURE_WINDOWS, int((b - a) // FEATURE_WINDOW_SECONDS))
+            if n:
+                context_offsets.extend(np.linspace(a - start, b - start - FEATURE_WINDOW_SECONDS, n))
+        offsets.extend(context_offsets[:MAX_FEATURE_WINDOWS - len(offsets)])
     with LOCK, connect() as db:
-        db.execute("UPDATE feature_status SET status='running',total=? WHERE segment_id=? AND revision=?", (count, segment_id, revision))
-    offsets = np.linspace(0, duration - width, count)
+        db.execute("UPDATE feature_status SET status='running',total=? WHERE segment_id=? AND revision=?", (len(offsets), segment_id, revision))
     windows = []
-    for offset in offsets:
-        cmd = [ffmpeg(), "-nostdin", "-v", "error", "-threads", "1", "-ss", str(start + offset), "-i", str(path), "-t", str(width), "-map", "0:a:0", "-ac", "2", "-ar", "16000", "-f", "s16le", "-"]
+    for index, offset in enumerate(offsets):
+        window_width = width if index < count else FEATURE_WINDOW_SECONDS
+        cmd = [ffmpeg(), "-nostdin", "-v", "error", "-threads", "1", "-ss", str(start + offset), "-i", str(path), "-t", str(window_width), "-map", "0:a:0", "-ac", "2", "-ar", "16000", "-f", "s16le", "-"]
         raw = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60).stdout
         pcm = np.frombuffer(raw, dtype="<i2")
         if len(pcm) < 2:
@@ -534,8 +562,8 @@ def feature_job(segment_id, revision=None):
             if len(frame) < 16000:
                 frame = np.pad(frame, ((0, 16000 - len(frame)), (0, 0)))
             vectors.append(features_for_second(frame))
-        windows.append({"offset": round(float(offset), 3), "duration": round(width, 3),
-                         "features": np.mean(vectors, axis=0).tolist()})
+        windows.append({"offset": round(float(offset), 3), "duration": round(window_width, 3),
+                         "context": index >= count, "features": np.mean(vectors, axis=0).tolist()})
         with LOCK, connect() as db:
             db.execute("UPDATE feature_status SET completed=? WHERE segment_id=? AND revision=?", (len(windows), segment_id, revision))
     vector = json.dumps({"version": 2, "segment_seconds": duration, "window_seconds": FEATURE_WINDOW_SECONDS,
@@ -611,10 +639,10 @@ def restore(blob):
             if version not in (1, 2) or (version == 2 and "settings.json" not in names):
                 raise ValueError("备份版本不支持")
             restored_config = json.loads(archive.read("settings.json")) if version == 2 else None
-            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or (not isinstance(v, bool) if k in ("scan_subdirectories", "emby_auto") else not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= (3600 if k == 'merge_gap' else 100)) if k in ('emby_threshold', 'review_threshold', 'merge_gap') else not isinstance(v, str)) for k, v in restored_config.items())):
+            if restored_config is not None and (not isinstance(restored_config, dict) or any(not isinstance(k, str) or (not isinstance(v, bool) if k in ("scan_subdirectories", "emby_auto") else not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= (3600 if k == 'merge_gap' else 300 if k == 'feature_min_seconds' else 100)) if k in ('emby_threshold', 'review_threshold', 'merge_gap', 'feature_min_seconds') else not isinstance(v, str)) for k, v in restored_config.items())):
                 raise ValueError("备份配置无效")
             if restored_config is not None:
-                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db", "scan_subdirectories", "emby_auto", "emby_threshold", "review_threshold", "merge_gap"}
+                allowed = {"watch_dir", "mode", "schedule", "temp_dir", "ffmpeg", "webdav_url", "webdav_user", "emby_url", "emby_db", "scan_subdirectories", "emby_auto", "emby_threshold", "review_threshold", "merge_gap", "feature_min_seconds"}
                 if set(restored_config) - allowed:
                     raise ValueError("备份配置包含未知项目")
                 validate_url(restored_config.get("webdav_url", ""), ("https",))
@@ -942,7 +970,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not isinstance(data['emby_auto'], bool):
                             raise ValueError('自动写入设置无效')
                         config['emby_auto'] = data['emby_auto']
-                    for key, maximum in (('emby_threshold', 100), ('review_threshold', 100), ('merge_gap', 3600)):
+                    for key, maximum in (('emby_threshold', 100), ('review_threshold', 100), ('merge_gap', 3600), ('feature_min_seconds', 300)):
                         if key in data:
                             value = float(data[key])
                             if not math.isfinite(value) or not 0 <= value <= maximum:
@@ -1020,6 +1048,14 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("批次无效")
                     result = db.execute("UPDATE segments SET review='pending',review_batch=NULL,feature_revision=feature_revision+1 WHERE video_id=? AND review='false_positive' AND review_batch=?", (video_id, batch))
                     response = {"ok": True, "count": result.rowcount}
+                elif self.path == "/api/profile-sample-reextract":
+                    segment_id, profile_id, revision = int(data['id']), int(data['profile_id']), int(data['revision'])
+                    row = db.execute("SELECT s.feature_revision,s.review,s.review_batch FROM segments s JOIN videos v ON v.id=s.video_id WHERE s.id=? AND v.profile_id=?", (segment_id, profile_id)).fetchone()
+                    if not row or row['feature_revision'] != revision or row['review_batch'] is not None or row['review'] not in ('correct', 'missed', 'false_positive'):
+                        raise ValueError('样本已变化或不存在，请刷新')
+                    db.execute('UPDATE segments SET feature_revision=feature_revision+1 WHERE id=?', (segment_id,))
+                    feature_id = (segment_id, revision + 1)
+                    db.execute("INSERT INTO feature_status(segment_id,revision,status) VALUES(?,?,'queued') ON CONFLICT(segment_id) DO UPDATE SET revision=excluded.revision,status='queued',completed=0,total=0,error=NULL", feature_id)
                 elif self.path == "/api/profile-sample-delete":
                     segment_id, profile_id, revision = int(data["id"]), int(data["profile_id"]), int(data["revision"])
                     row = db.execute("SELECT s.feature_revision,s.features,EXISTS(SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id) has_boundary FROM segments s JOIN videos v ON v.id=s.video_id WHERE s.id=? AND v.profile_id=?", (segment_id, profile_id)).fetchone()

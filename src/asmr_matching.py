@@ -41,6 +41,7 @@ def programme_windows(features, references, threshold, window_seconds=2, progres
     if not references:
         return []
     vectors = np.asarray([r['vector'] for r in references], dtype=float) / SCALE
+    context_penalty = np.array([0.5 if r.get('context') else 0.0 for r in references])
     positive = np.array([r['review'] in ('correct', 'missed') and bool(r['label']) for r in references])
     negatives = {}
     for i, reference in enumerate(references):
@@ -56,7 +57,7 @@ def programme_windows(features, references, threshold, window_seconds=2, progres
         if not len(window):
             continue
         query = np.mean(window, axis=0) / SCALE
-        distances = np.linalg.norm(vectors - query, axis=1)
+        distances = np.linalg.norm(vectors - query, axis=1) + context_penalty
         index = int(np.argmin(np.where(positive, distances, np.inf)))
         distance = float(distances[index])
         label = references[index]['label']

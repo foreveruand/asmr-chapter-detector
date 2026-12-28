@@ -6,6 +6,34 @@ import pytest
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='Node.js is unavailable')
+def test_dynamic_settings_are_attached_before_lookup():
+    root = Path(__file__).resolve().parents[1]
+    script = r'''
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const source = fs.readFileSync('web/app.js', 'utf8');
+const code = source.slice(source.indexOf('const settingsCard='), source.indexOf('const ocrEnabledLabel='));
+class Element {
+  constructor() { this.children=[]; this.parentElement=null; this.id=''; }
+  append(...items) { for (const item of items) if (item instanceof Element) { item.parentElement=this; this.children.push(item); } }
+  insertBefore(item, before) { item.parentElement=this; this.children.splice(this.children.indexOf(before), 0, item); }
+  querySelector() { return new Element(); }
+}
+const body = new Element(), card = new Element(), save = new Element();
+save.id='settings-save'; body.append(card); card.append(save);
+for (const id of ['webdav-settings','emby-settings']) { const el=new Element(); el.id=id; body.append(el); }
+function find(node, id) { if (node.id===id) return node; for (const child of node.children) { const found=find(child,id); if (found) return found; } return null; }
+const document = {createElement: () => new Element(), getElementById: id => find(body,id)};
+const context = {document, $: id => document.getElementById(id)};
+vm.createContext(context); vm.runInContext(code, context);
+assert.strictEqual(document.getElementById('review-threshold').max, '100');
+assert.strictEqual(document.getElementById('merge-gap').max, '3600');
+assert.strictEqual(document.getElementById('emby-threshold').max, '100');
+assert.strictEqual(card.children[0].children.some(el => el.children.some(child => child.id === 'merge-gap')), true);
+'''
+    subprocess.run(['node', '-e', script], cwd=root, check=True)
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='Node.js is unavailable')
 def test_review_time_format_and_validation():
     root = Path(__file__).resolve().parents[1]
     script = r'''

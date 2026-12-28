@@ -122,6 +122,20 @@ class WebTests(unittest.TestCase):
             rows = [{'id': i, 'start': c[0], 'label': '', 'review': 'pending', 'suggestion': json.dumps({'notice': c[3]})} for i, c in enumerate(candidates)]
             self.assertEqual(chapter_candidates(rows, 2, 1000)['chapters'], [])
 
+    def test_ocr_uses_automatic_start_only_without_confirmed_start(self):
+        from src import asmr_detector
+        from src.asmr_web_emby import chapter_candidates
+        config = {'ocr': {'enabled': True, 'strong_keywords': ['example']}}
+        with patch.object(web, 'ffmpeg', return_value='ffmpeg'), patch.object(asmr_detector, 'detect_end', return_value=500) as end:
+            candidates, _ = web.optional_candidates(1, self.root / 'video.mkv', config, None, 1000, 1000, automatic_start=100)
+            self.assertEqual(end.call_args.args[1], 100)
+            self.assertIn('未确认的自动起点', candidates[0][3])
+            rows = [{'id': 1, 'start': 500, 'label': '', 'review': 'pending', 'suggestion': json.dumps({'notice': candidates[0][3]})}]
+            self.assertEqual(chapter_candidates(rows, 2, 1000)['chapters'], [])
+            candidates, _ = web.optional_candidates(1, self.root / 'video.mkv', config, 0, 1000, 1000, automatic_start=100)
+            self.assertEqual(end.call_args.args[1], 0)
+            self.assertNotIn('自动起点', candidates[0][3])
+
     def test_webdav_download_limits_and_uses_configured_origin(self):
         from types import SimpleNamespace
         web.private_json(web.config_file(), {'webdav_url': 'https://example.invalid/dav', 'webdav_user': 'user'})
@@ -223,7 +237,9 @@ class WebTests(unittest.TestCase):
             web.scan_job(video_id)
             with web.connect() as db:
                 segment = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,source) VALUES(?,0,6,'manual','missed','tap','manual')", (video_id,)).lastrowid
+                short = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,source) VALUES(?,2,3,'manual','missed','tap','manual')", (video_id,)).lastrowid
             web.feature_job(segment)
+            web.feature_job(short)
         with web.connect() as db:
             result = db.execute('SELECT features FROM segments WHERE id=?', (segment,)).fetchone()[0]
             features = json.loads(result)
@@ -231,6 +247,10 @@ class WebTests(unittest.TestCase):
             self.assertEqual([w['offset'] for w in features['windows']], [0, 2, 4])
             self.assertLess(features['windows'][0]['features'][4], 1500)
             self.assertGreater(features['windows'][-1]['features'][4], 2500)
+            expanded = json.loads(db.execute('SELECT features FROM segments WHERE id=?', (short,)).fetchone()[0])['windows']
+            self.assertEqual((expanded[0]['offset'], expanded[0]['duration'], expanded[0]['context']), (0, 1, False))
+            self.assertEqual([w['offset'] for w in expanded[1:]], [-2, 1])
+            self.assertTrue(all(w['context'] for w in expanded[1:]))
             self.assertEqual(db.execute('SELECT status FROM videos WHERE id=?', (video_id,)).fetchone()[0], 'done')
 
     def test_long_annotations_sample_across_full_range(self):
@@ -326,6 +346,37 @@ class WebTests(unittest.TestCase):
             rank.assert_called_once()
         with web.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM segments WHERE video_id=? AND kind='start_boundary'", (two,)).fetchone()[0], 1)
+
+    def test_scan_uses_only_boundary_within_threshold_for_ocr(self):
+        import numpy as np
+        from src import asmr_report, asmr_boundary, asmr_detector
+        folder = self.root / 'recordings'; folder.mkdir()
+        first = folder / '[2026-01][example][person]one.mkv'
+        second = folder / '[2026-02][example][person]two.mkv'
+        for path in (first, second):
+            path.write_bytes(b'fake')
+            os.utime(path, (time.time()-300, time.time()-300))
+        with web.connect() as db:
+            db.execute("INSERT INTO settings VALUES('watch_dir',?)", (str(folder),))
+        with patch.object(web.WORK, 'put'):
+            one, two = web.enqueue(first), web.enqueue(second)
+        with web.connect() as db:
+            db.execute("UPDATE profiles SET config=?", (json.dumps({'ocr': {'enabled': True, 'strong_keywords': ['example']}}),))
+            segment = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label) VALUES(?,70,71,'manual','missed','ASMR正式开始')", (one,)).lastrowid
+            db.execute('INSERT INTO boundary_samples VALUES(?,?)', (segment, json.dumps([1]*24)))
+        features = np.tile([-20, 2, 1, .1, 1000, .1, .1, 0], (200, 1))
+        with (patch.object(asmr_report, 'scan', return_value=(features, [])),
+              patch.object(asmr_boundary, 'rank_candidates', return_value=[{'seconds': 80, 'distance': 1, 'example_count': 1}, {'seconds': 100, 'distance': 3, 'example_count': 1}]),
+              patch.object(asmr_detector.FrameExtractor, 'probe_duration', return_value=1000),
+              patch.object(asmr_detector, 'detect_end', return_value=500) as end,
+              patch.object(web, 'ffmpeg', return_value='ffmpeg')):
+            web.scan_job(two)
+        self.assertEqual(end.call_args.args[1], 80)
+        with web.connect() as db:
+            rows = db.execute("SELECT kind, review, suggestion FROM segments WHERE video_id=? ORDER BY kind", (two,)).fetchall()
+        self.assertEqual([row['kind'] for row in rows], ['ocr_end', 'start_boundary'])
+        self.assertTrue(all(row['review'] == 'pending' for row in rows))
+        self.assertIn('未确认的自动起点', json.loads(rows[0]['suggestion'])['notice'])
 
     def test_http_auth_csrf_and_settings(self):
         server = web.ThreadingHTTPServer(('127.0.0.1', 0), web.Handler)
@@ -466,7 +517,7 @@ class WebTests(unittest.TestCase):
             if not resume.wait(5):
                 raise TimeoutError('feature job did not resume')
             return SimpleNamespace(stdout=b'\0' * 64000)
-        with patch.object(web, 'ffmpeg', return_value='ffmpeg'), patch.object(web.subprocess, 'run', side_effect=decode):
+        with patch.object(web, 'ffmpeg', return_value='ffmpeg'), patch('src.asmr_detector.FrameExtractor.probe_duration', return_value=30), patch.object(web.subprocess, 'run', side_effect=decode):
             job = threading.Thread(target=web.feature_job, args=(segment, 0)); job.start()
             self.assertTrue(started.wait(5))
             try:
