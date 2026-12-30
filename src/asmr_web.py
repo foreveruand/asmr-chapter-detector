@@ -38,6 +38,7 @@ MAX_FEATURE_WINDOWS = 60
 MAX_REFERENCE_WINDOWS = 15
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".flac", ".mka", ".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".webm", ".mov"}
 LOCK = threading.RLock()
+OCR_PROGRESS = {}
 EVIDENCE_LOCK = threading.Lock()
 WORK = queue.Queue()
 EVENTS = deque(maxlen=200)
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS boundary_samples(segment_id INTEGER PRIMARY KEY, vect
 CREATE TABLE IF NOT EXISTS emby_results(video_id INTEGER PRIMARY KEY, message TEXT NOT NULL, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS scan_history(id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL, status TEXT NOT NULL, started REAL NOT NULL, finished REAL, seconds INTEGER NOT NULL DEFAULT 0, error TEXT);
 CREATE TABLE IF NOT EXISTS feature_status(segment_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, status TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, error TEXT);
+CREATE TABLE IF NOT EXISTS web_sessions(session_id TEXT PRIMARY KEY, username TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
 """
 
 
@@ -108,6 +110,8 @@ def init():
         db.execute("UPDATE videos SET status='cancelled' WHERE status='cancelling'")
         pending = [r[0] for r in db.execute("SELECT id FROM videos WHERE status='queued' ORDER BY queue_order,updated,id")]
         db.execute("UPDATE feature_status SET status='failed',error='服务中断，请重新保存标注' WHERE status IN ('queued','running')")
+        from . import auth as auth_mod
+        auth_mod.clean_expired_sessions(db)
     for video_id in pending:
         WORK.put(("scan", video_id))
 
@@ -332,8 +336,8 @@ def worker():
             WORK.task_done()
 
 
-def optional_candidates(video_id, path, config, confirmed_start, duration, seconds, automatic_start=None):
-    from src.asmr_detector import DetectionError, EndNotFound, FrameExtractor, detect_end
+def optional_candidates(video_id, path, config, duration, seconds):
+    from src.asmr_detector import DetectionError, EndNotFound, FrameExtractor, detect_end, END_COARSE_STEP
     candidates, notices = [], []
     check = lambda: scan_progress(video_id, seconds)
     if config.get('audio_start_mode') == 'stereo_balance':
@@ -342,26 +346,34 @@ def optional_candidates(video_id, path, config, confirmed_start, duration, secon
     if isinstance(ocr, dict) and ocr.get('enabled') is True:
         if not (ocr.get('strong_keywords') or ocr.get('weak_keywords')):
             notices.append('OCR 未配置关键词')
-        elif (confirmed_start is None and automatic_start is None) or not duration:
-            notices.append('OCR 需要已确认的 ASMR 起点或符合门槛的自动起点候选，以及可探测的时长；请标注后重新检测')
+        elif not duration or not math.isfinite(duration) or duration <= 0:
+            notices.append('OCR 需要可探测的录播时长')
         else:
-            start = confirmed_start if confirmed_start is not None else automatic_start
-            source_notice = '；使用未确认的自动起点，需人工复核' if confirmed_start is None else ''
             class CheckedExtractor(FrameExtractor):
                 def get_frame(self, *args, **kwargs):
                     check()
+                    with LOCK:
+                        OCR_PROGRESS[video_id] += 1
                     return super().get_frame(*args, **kwargs)
             extractor = CheckedExtractor(str(path), ffmpeg=ffmpeg())
             extractor.ocr_profile = ocr
+            with LOCK:
+                OCR_PROGRESS[video_id] = 0
             try:
-                end = detect_end(extractor, int(start), duration)
+                coarse_step = ocr.get('coarse_step', END_COARSE_STEP)
+                if isinstance(coarse_step, bool) or not isinstance(coarse_step, int) or not 5 <= coarse_step <= 600:
+                    raise DetectionError('OCR 粗扫间隔无效')
+                end = detect_end(extractor, 0, duration, search_offset=0, coarse_step=coarse_step)
                 if 0 <= end < duration:
-                    candidates.append((end, min(end + 1, duration), 'ocr_end', 'OCR 结束画面候选，未经校准，需人工复核' + source_notice))
+                    candidates.append((end, min(end + 1, duration), 'ocr_end', 'OCR 结束画面候选，未经校准，需人工复核'))
             except EndNotFound:
                 notices.append('OCR 未发现结束画面')
             except (DetectionError, ImportError, OSError):
                 logging.exception('OCR 候选检测失败')
                 notices.append('OCR 检测失败或依赖不可用，请查看服务日志')
+            finally:
+                with LOCK:
+                    OCR_PROGRESS.pop(video_id, None)
     return candidates, notices
 
 
@@ -381,12 +393,11 @@ def scan_job(video_id):
         stat = path.stat()
         if stat.st_size != video['size'] or stat.st_mtime != video['mtime'] or time.time() - stat.st_mtime < 120:
             raise ValueError('录播已变化或仍在写入，请重新提交')
-        reference = db.execute("SELECT s.features,s.label,s.review,v.id video_id FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.label IS NOT NULL AND s.label != '' AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
-        boundary_refs = db.execute("SELECT b.vector FROM boundary_samples b JOIN segments s ON s.id=b.segment_id JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.review IN ('correct','missed') ORDER BY s.id DESC LIMIT 100", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
+        reference = db.execute("SELECT s.features,s.label,s.review,v.id video_id FROM segments s JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.kind != 'ocr_end' AND s.label IS NOT NULL AND s.label != '' AND s.features IS NOT NULL AND s.review_batch IS NULL AND s.review IN ('correct','false_positive','missed') ORDER BY s.id DESC LIMIT 3000", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
+        boundary_refs = db.execute("SELECT b.vector FROM boundary_samples b JOIN segments s ON s.id=b.segment_id JOIN videos v ON v.id=s.video_id WHERE v.profile_id=? AND v.id != ? AND s.kind != 'ocr_end' AND s.review IN ('correct','missed') ORDER BY s.id DESC LIMIT 100", (video["profile_id"], video_id)).fetchall() if video["profile_id"] else []
         profile = db.execute('SELECT config FROM profiles WHERE id=?', (video['profile_id'],)).fetchone() if video['profile_id'] else None
         config = json.loads(profile['config']) if profile else {}
         scan_settings = settings(db)
-        confirmed = db.execute("SELECT min(start) FROM segments WHERE video_id=? AND label='ASMR正式开始' AND review IN ('correct','missed')", (video_id,)).fetchone()[0]
         db.execute("UPDATE videos SET status='running',updated=? WHERE id=?", (time.time(), video_id))
         db.execute("INSERT INTO scan_history(video_id,status,started) VALUES(?,'running',?)", (video_id, time.time()))
     from src.asmr_detector import FrameExtractor
@@ -397,8 +408,7 @@ def scan_job(video_id):
     scan_progress(video_id, len(features))
     boundary = [r for r in rank_candidates(features, [json.loads(r["vector"]) for r in boundary_refs])
                 if r['distance'] <= scan_settings['review_threshold']] if boundary_refs else []
-    automatic_start = boundary[0]['seconds'] if boundary else None
-    extra, notices = optional_candidates(video_id, path, config, confirmed, duration, len(features), automatic_start)
+    extra, notices = optional_candidates(video_id, path, config, duration, len(features))
     references = []
     for row in reference:
         if row['video_id'] == video_id or not row['label'] or row['label'] == 'ASMR正式开始':
@@ -519,7 +529,7 @@ def feature_job(segment_id, revision=None):
     from src.asmr_boundary import signature
     with LOCK, connect() as db:
         segment = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
-        if not segment or segment["review_batch"] is not None or segment["review"] not in ("correct", "false_positive", "missed") or (revision is not None and revision != segment["feature_revision"]):
+        if not segment or segment["kind"] == "ocr_end" or segment["review_batch"] is not None or segment["review"] not in ("correct", "false_positive", "missed") or (revision is not None and revision != segment["feature_revision"]):
             db.execute("UPDATE feature_status SET status='superseded' WHERE segment_id=? AND revision=?", (segment_id, revision))
             return
         revision = segment["feature_revision"]
@@ -611,6 +621,8 @@ def backup_bytes():
         snapshot = Path(temp) / "review.db"
         with connect() as source, sqlite3.connect(snapshot) as dest:
             source.backup(dest)
+        with sqlite3.connect(snapshot) as snapshot_db:
+            snapshot_db.execute("DELETE FROM web_sessions")
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(snapshot, "review.db")
@@ -666,6 +678,7 @@ def restore(blob):
                 dest.execute("UPDATE videos SET status='failed',error='备份中的任务未恢复，请手动重新提交' WHERE status IN ('queued','running','paused','cancelling')")
                 dest.execute("UPDATE scan_history SET status='interrupted',finished=? WHERE status='running'", (time.time(),))
                 dest.execute("UPDATE feature_status SET status='failed',error='备份中的任务未恢复，请重新保存标注' WHERE status IN ('queued','running')")
+                dest.execute("DELETE FROM web_sessions")
                 if restored_config is None:
                     legacy = {r["key"]: r["value"] for r in dest.execute("SELECT key,value FROM settings")}
                     restored_config = {**previous_config, **legacy}
@@ -755,6 +768,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ASMRReview"
+    
+    # cookies 属性
+    @property
+    def cookies(self):
+        """解析 Cookie 头部。"""
+        cookie_header = self.headers.get("Cookie", "")
+        cookies = {}
+        for part in cookie_header.split(";"):
+            part = part.strip()
+            if "=" in part:
+                key, value = part.split("=", 1)
+                cookies[key.strip()] = value.strip()
+        return cookies
 
     def log_message(self, fmt, *args):
         try:
@@ -765,14 +791,18 @@ class Handler(BaseHTTPRequestHandler):
         level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.DEBUG
         logging.log(level, "HTTP %d", status)
 
-    def authorized(self):
-        auth = self.headers.get("Authorization", "")
+    def check_session(self):
+        """检查会话认证，返回用户名或 None。"""
+        session_id = self.cookies.get("auth_session")
+        if not session_id:
+            return None
         try:
-            kind, encoded = auth.split(" ", 1)
-            username, password = base64.b64decode(encoded, validate=True).decode().split(":", 1)
-            return kind.lower() == "basic" and hmac.compare_digest(username, "admin") and hmac.compare_digest(password, self.server.password)
-        except (ValueError, UnicodeError):
-            return False
+            from . import auth as auth_mod
+            with LOCK, connect() as conn:
+                return auth_mod.get_session(conn, session_id)
+        except Exception:
+            logging.exception("会话校验失败")
+            return None
 
     def send_data(self, code, data, content_type="application/json; charset=utf-8", extra=None):
         if not isinstance(data, bytes):
@@ -789,10 +819,47 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def redirect(self, location):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def check_auth(self):
-        if self.authorized():
+        """检查认证 - API 请求需要有效会话，Web 请求需要会话或跳转登录。
+        未设置密码时，Web 页面请求跳转到 /init 完成首次设置。
+        
+        认证方式：会话 Cookie (auth_session)。
+        """
+        from . import auth as auth_mod
+        try:
+            with connect() as conn:
+                has_password = auth_mod.has_web_password(conn)
+        except Exception:
+            has_password = False
+
+        url_path = urllib.parse.urlsplit(self.path).path
+
+        # API 请求需要认证
+        if url_path.startswith("/api/"):
+            if not has_password:
+                self.send_data(401, {"error": "尚未设置 Web 密码，请先完成初始化"})
+                return False
+            if self.check_session():
+                return True
+            self.send_data(401, {"error": "需要认证"})
+            return False
+
+        # Web 页面请求
+        if not has_password:
+            self.redirect("/init")
+            return False
+
+        if self.check_session():
             return True
-        self.send_data(401, {"error": "需要认证"}, extra={"WWW-Authenticate": 'Basic realm="ASMR Review", charset="UTF-8"'})
+
+        # 未认证，跳转登录页面
+        self.redirect("/login")
         return False
 
     def read_body(self):
@@ -802,10 +869,24 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(size)
 
     def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        # 认证路由（登录/初始化）无需会话即可访问
+        if url.path == "/login":
+            from . import auth_routes
+            auth_routes.handle_login_get(self, query)
+            return
+        if url.path == "/init":
+            from . import auth_routes
+            auth_routes.handle_init_get(self, query)
+            return
+        if url.path == "/logout":
+            from . import auth_routes
+            auth_routes.handle_logout(self)
+            return
         if not self.check_auth():
             return
         try:
-            url = urllib.parse.urlsplit(self.path)
             if url.path in ("/", "/app.js", "/style.css"):
                 path = ROOT / "web" / ("index.html" if url.path == "/" else url.path[1:])
                 mime = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}[path.suffix]
@@ -817,17 +898,18 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/webdav-list":
                 self.send_data(200, {"backups": list_webdav()})
                 return
-            query = urllib.parse.parse_qs(url.query)
             with LOCK, connect() as db:
                 if url.path == "/api/state":
                     secrets = read_json(secret_file())
-                    result = {"settings": settings(db), "secret_status": {"webdav_password": bool(secrets.get("webdav_password") or os.getenv("ASMR_WEBDAV_PASSWORD")), "emby_token": bool(secrets.get("emby_token") or os.getenv("EMBY_TOKEN"))}, "profiles": [dict(r) for r in db.execute("SELECT p.*, (SELECT count(*) FROM videos v JOIN segments s ON s.video_id=v.id WHERE v.profile_id=p.id AND (s.features IS NOT NULL OR EXISTS (SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id))) samples FROM profiles p ORDER BY p.id")],
+                    result = {"settings": settings(db), "secret_status": {"webdav_password": bool(secrets.get("webdav_password") or os.getenv("ASMR_WEBDAV_PASSWORD")), "emby_token": bool(secrets.get("emby_token") or os.getenv("EMBY_TOKEN"))}, "profiles": [dict(r) for r in db.execute("SELECT p.*, (SELECT count(*) FROM videos v JOIN segments s ON s.video_id=v.id WHERE v.profile_id=p.id AND s.kind != 'ocr_end' AND (s.features IS NOT NULL OR EXISTS (SELECT 1 FROM boundary_samples b WHERE b.segment_id=s.id))) samples FROM profiles p ORDER BY p.id")],
                               "videos": [dict(r) for r in db.execute("SELECT v.id,v.path,v.status,v.error,v.updated,v.progress_seconds,v.duration,v.queue_order,p.name profile,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review='pending') pending_count,(SELECT count(*) FROM segments s WHERE s.video_id=v.id AND s.review!='pending') reviewed_count FROM videos v LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY v.updated DESC")],
                               "segments": [dict(r) for r in db.execute("SELECT s.id,s.video_id,s.start,s.end,s.kind,s.review,s.label,s.note,s.source,s.suggestion,CASE WHEN s.features IS NULL THEN 0 ELSE 1 END has_features,v.path,p.name profile FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN profiles p ON p.id=v.profile_id ORDER BY CASE s.review WHEN 'pending' THEN 0 ELSE 1 END,CASE s.kind WHEN 'start_boundary' THEN 0 ELSE 1 END,s.id LIMIT 500")],
                               "auto_emby": "实验性自动写入已开启" if settings(db)['emby_auto'] else "自动写入已关闭",
                               "emby_results": [dict(r) for r in db.execute('SELECT video_id,message,updated FROM emby_results ORDER BY updated DESC LIMIT 100')],
                               "history": [dict(r) for r in db.execute('SELECT h.*,v.path FROM scan_history h JOIN videos v ON v.id=h.video_id ORDER BY h.id DESC LIMIT 100')],
                               "features": [dict(r) for r in db.execute('SELECT f.*,v.path FROM feature_status f JOIN segments s ON s.id=f.segment_id JOIN videos v ON v.id=s.video_id ORDER BY f.rowid DESC LIMIT 100')], "events": list(EVENTS), "logs": list(SERVICE_LOGS)}
+                    for video in result['videos']:
+                        video['ocr_frames'] = OCR_PROGRESS.get(video['id'])
                     self.send_data(200, result)
                     return
                 if url.path == "/api/segments":
@@ -861,7 +943,7 @@ class Handler(BaseHTTPRequestHandler):
                     page = max(0, int(query.get("page", ["0"])[0]))
                     if not db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone():
                         raise ValueError("主播不存在")
-                    where = "v.profile_id=? AND (s.features IS NOT NULL OR b.vector IS NOT NULL)"
+                    where = "v.profile_id=? AND s.kind != 'ocr_end' AND (s.features IS NOT NULL OR b.vector IS NOT NULL)"
                     total = db.execute(f"SELECT count(*) FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN boundary_samples b ON b.segment_id=s.id WHERE {where}", (profile_id,)).fetchone()[0]
                     rows = db.execute(f"SELECT s.id,s.start,s.end,s.label,s.review,s.kind,s.features,s.feature_revision,v.path,b.vector boundary FROM segments s JOIN videos v ON v.id=s.video_id LEFT JOIN boundary_samples b ON b.segment_id=s.id WHERE {where} ORDER BY s.id DESC LIMIT 25 OFFSET ?", (profile_id, page * 25)).fetchall()
                     self.send_data(200, {"samples": [dict(r) for r in rows], "total": total, "page": page})
@@ -893,6 +975,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_data(400, {"error": "请求失败，请检查设置或服务日志"})
 
     def do_POST(self):
+        # 认证路由（登录提交/初始化提交）无需会话或 X-ASMR-Request 头
+        if self.path in ("/login", "/init"):
+            try:
+                body = self.read_body()
+            except ValueError:
+                self.send_data(400, {"error": "请求过大"})
+                return
+            from . import auth_routes
+            if self.path == "/login":
+                auth_routes.handle_login_post(self, body)
+            else:
+                auth_routes.handle_init_post(self, body)
+            return
+
         if not self.check_auth():
             return
         if self.headers.get("X-ASMR-Request") != "1":
@@ -1007,6 +1103,9 @@ class Handler(BaseHTTPRequestHandler):
                     ocr = config.get('ocr', {})
                     if not isinstance(ocr, dict) or not isinstance(ocr.get('enabled', False), bool):
                         raise ValueError('OCR 配置无效')
+                    step = ocr.get('coarse_step', 60)
+                    if isinstance(step, bool) or not isinstance(step, int) or not 5 <= step <= 600:
+                        raise ValueError('OCR 粗扫间隔须为 5 到 600 秒的整数')
                     for key in ('strong_keywords', 'weak_keywords'):
                         words = ocr.get(key, [])
                         if not isinstance(words, list) or len(words) > 100 or any(not isinstance(word, str) or not word.strip() or len(word) > 100 for word in words):
@@ -1022,13 +1121,14 @@ class Handler(BaseHTTPRequestHandler):
                         row = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
                         if not row:
                             raise ValueError("片段不存在")
-                        db.execute("UPDATE segments SET start=?,end=?,review=?,label=?,note=?,features=NULL,feature_revision=feature_revision+1,review_batch=NULL WHERE id=?", (start, end, review, label, note, segment_id))
-                        db.execute("DELETE FROM boundary_samples WHERE segment_id=?", (segment_id,))
+                        db.execute("UPDATE segments SET start=?,end=?,review=?,label=?,note=?,features=CASE WHEN kind='ocr_end' THEN features ELSE NULL END,feature_revision=feature_revision+1,review_batch=NULL WHERE id=?", (start, end, review, label, note, segment_id))
+                        if row['kind'] != 'ocr_end':
+                            db.execute("DELETE FROM boundary_samples WHERE segment_id=?", (segment_id,))
                     else:
                         video_id = int(data["video_id"])
                         safe_video(db, video_id)
                         segment_id = db.execute("INSERT INTO segments(video_id,start,end,kind,review,label,note,source) VALUES(?,?,?,'manual',?,?,?,'manual')", (video_id, start, end, review, label, note)).lastrowid
-                    if review != "uncertain":
+                    if review != "uncertain" and (not data.get("id") or row['kind'] != 'ocr_end'):
                         feature_id = (segment_id, db.execute("SELECT feature_revision FROM segments WHERE id=?", (segment_id,)).fetchone()[0])
                         db.execute("INSERT INTO feature_status(segment_id,revision,status) VALUES(?,?,'queued') ON CONFLICT(segment_id) DO UPDATE SET revision=excluded.revision,status='queued',completed=0,total=0,error=NULL", feature_id)
                 elif self.path == "/api/review-batch":
@@ -1050,8 +1150,8 @@ class Handler(BaseHTTPRequestHandler):
                     response = {"ok": True, "count": result.rowcount}
                 elif self.path == "/api/profile-sample-reextract":
                     segment_id, profile_id, revision = int(data['id']), int(data['profile_id']), int(data['revision'])
-                    row = db.execute("SELECT s.feature_revision,s.review,s.review_batch FROM segments s JOIN videos v ON v.id=s.video_id WHERE s.id=? AND v.profile_id=?", (segment_id, profile_id)).fetchone()
-                    if not row or row['feature_revision'] != revision or row['review_batch'] is not None or row['review'] not in ('correct', 'missed', 'false_positive'):
+                    row = db.execute("SELECT s.feature_revision,s.review,s.review_batch,s.kind FROM segments s JOIN videos v ON v.id=s.video_id WHERE s.id=? AND v.profile_id=?", (segment_id, profile_id)).fetchone()
+                    if not row or row['kind'] == 'ocr_end' or row['feature_revision'] != revision or row['review_batch'] is not None or row['review'] not in ('correct', 'missed', 'false_positive'):
                         raise ValueError('样本已变化或不存在，请刷新')
                     db.execute('UPDATE segments SET feature_revision=feature_revision+1 WHERE id=?', (segment_id,))
                     feature_id = (segment_id, revision + 1)
@@ -1080,14 +1180,10 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.getenv("ASMR_WEB_PORT", "8787")))
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"), default=os.getenv("ASMR_WEB_LOG_LEVEL", "INFO").upper())
     args = parser.parse_args()
-    password = os.getenv("ASMR_WEB_PASSWORD", "")
-    if len(password) < 16 or not password.isascii() or ":" in password:
-        parser.error("ASMR_WEB_PASSWORD 必须是至少 16 位 ASCII 字符，且不能包含冒号")
     logging.basicConfig(level=getattr(logging, args.log_level))
     logging.getLogger().addHandler(WebLogHandler())
     init()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
-    server.password = password
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
     logging.info("复核服务已启动；实验性 Emby 写入可在设置中启用")
